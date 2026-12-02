@@ -322,19 +322,19 @@ CPU 使用率不高，回應卻很慢 & \code{go tool trace}，看 G 在等什�
 % ============================================================
 \blk{實測}
 
-環境是 20 個 logical CPU、Go 1.27.3。程式都只用標準函式庫，放在專案的 \code{gmp/} 底下。
+環境是 20 個 logical CPU、Go 1.27.3。程式都只用標準函式庫，放在專案的 \code{demo/gmp/} 底下。
 
 \begin{tbl}
-\begin{xltabular}{\linewidth}{@{}P{3.3cm}P{5.6cm}L@{}}
+\begin{xltabular}{\linewidth}{@{}P{4.1cm}P{5.1cm}L@{}}
 \toprule
 \hd{程式} & \hd{做了什麼} & \hd{結果} \\
 \midrule
 \endhead
-\code{gmp/01-count} & 開 10 萬個 goroutine，看 thread 的數量 & P 是 1 時 3 個 thread，P 是 4 時 7 個，P 是 20 時 22 個，P 是 200 時 69 個 \\*
-\code{gmp/04-runnext} & 只用 1 個 P，連續開 10 個 G，每個印出自己的編號 & 跑 8 次。6 次印出 \code{9 0 1 2 3 4 5 6 7 8}，2 次印出 \code{5 0 1 2 3 4 9 6 7 8} \\
-\code{gmp/02-schedtrace} & 4 個 P，放進大量純運算的 G，每 20 ms 印一次各個 queue 的長度 & 看到批次拿取、61 的規則、time slice 約 16 ms。沒有看到 work stealing \\
-\code{gmp/07-nopriority} & 2 個 P。一個 G 反覆睡 1 ms，量每次實際多等多久。背景另外放 N 個純運算的 G & N 比 P 少：平均多等約 40 µs。N 大於等於 P：平均多等約 19.3 ms，N 是 2、8、10、20 都一樣 \\*
-\code{gmp/06-trace} & 16 個 G 各算一次 \code{fib(32)}，用 \code{go tool trace} 看 & 每個 G 約 5 ms 就算完，16 個合計 85.8 ms，看不到搶佔 \\
+\code{demo/gmp/01-count} & 開 10 萬個 goroutine，看 thread 的數量 & P 是 1 時 3 個 thread，P 是 4 時 7 個，P 是 20 時 22 個，P 是 200 時 69 個 \\*
+\code{demo/gmp/04-runnext} & 只用 1 個 P，連續開 10 個 G，每個印出自己的編號 & 跑 8 次。6 次印出 \code{9 0 1 2 3 4 5 6 7 8}，2 次印出 \code{5 0 1 2 3 4 9 6 7 8} \\
+\code{demo/gmp/02-schedtrace} & 4 個 P，放進大量純運算的 G，每 20 ms 印一次各個 queue 的長度 & 看到批次拿取、61 的規則、time slice 約 16 ms。沒有看到 work stealing \\
+\code{demo/gmp/07-nopriority} & 2 個 P。一個 G 反覆睡 1 ms，量每次實際多等多久。背景另外放 N 個純運算的 G & N 比 P 少：平均多等約 40 µs。N 大於等於 P：平均多等約 19.3 ms，N 是 2、8、10、20 都一樣 \\*
+\code{demo/gmp/06-trace} & 16 個 G 各算一次 \code{fib(32)}，用 \code{go tool trace} 看 & 每個 G 約 5 ms 就算完，16 個合計 85.8 ms，看不到搶佔 \\
 \bottomrule
 \end{xltabular}
 \end{tbl}
@@ -360,11 +360,11 @@ CPU 使用率不高，回應卻很慢 & \code{go tool trace}，看 G 在等什�
 專案裡還有兩個程式，沒有列在表裡：
 
 \begin{itemize}
-  \item \code{gmp/03-preempt}：只用一個 P，加上一個空的無窮迴圈，比較開啟和關閉 asynchronous preemption 的差別。
-  \item \code{gmp/00-runtime}：把 \code{runtime} package 公開的 function 各跑一次。
+  \item \code{demo/gmp/03-preempt}：只有一個 P，其中一個 G 是空的無窮迴圈。用它比較 asynchronous preemption 開啟和關閉的差別。
+  \item \code{demo/gmp/00-runtime}：把 \code{runtime} package 公開的 function 各跑一次。
 \end{itemize}
 
-\code{gmp/05-blocking} 的結果在\chref{ch:blocking}{2}。
+\code{demo/gmp/05-blocking} 的結果在\chref{ch:blocking}{2}。
 
 % ============================================================
 \blk{常見誤解}

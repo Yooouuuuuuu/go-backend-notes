@@ -176,7 +176,7 @@ if n > 30 {
 % ============================================================
 \blk{實測}
 
-程式是 \code{open/03-idem/main.go}，需要 Redis。為了能直接用 curl 測，這個程式不驗簽，直接相信 \code{X-App-Key} 這個 header。建立訂單的 handler 故意花 0.3 秒。rate limit 是 fixed window，每個接入方每 10 秒 30 次。
+程式是 \code{demo/open/03-idem/main.go}，需要 Redis。為了能直接用 curl 測，這個程式不驗簽，直接相信 \code{X-App-Key} 這個 header。建立訂單的 handler 故意花 0.3 秒。rate limit 是 fixed window，每個接入方每 10 秒 30 次。
 
 \begin{tbl}[idempotency key]
 \begin{xltabular}{\linewidth}{@{}P{5.2cm}LP{1.8cm}@{}}

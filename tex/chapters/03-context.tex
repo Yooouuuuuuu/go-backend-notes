@@ -93,7 +93,7 @@ deadline 存的是「11:43:05.000 到期」這種絕對的時間，不是「還�
 
 傳遞本身也幾乎沒有成本。ctx 是一個 interface 的值，傳遞時只複製兩個 pointer，不會複製裡面的內容。
 
-\code{demo/ctxpass} 示範這件事：deadline 是 1 秒，前兩層各花 300 ms，最後一層等一個要 2 秒的查詢。每一層進來時印出剩下的時間。下面是它的輸出。
+\code{demo/ctx/01-pass} 示範這件事：deadline 是 1 秒，前兩層各花 300 ms，最後一層等一個要 2 秒的查詢。每一層進來時印出剩下的時間。下面是它的輸出。
 
 \begin{codeout}
 service 剩餘 1s
@@ -287,7 +287,7 @@ ctx 不是一個裝滿欄位的大物件。每呼叫一次 \code{With} 開頭的
 \node[lab,anchor=north] at (7.25,-1.18) {取消往右傳：c1 結束，從它衍生出來的 c2、c3、c4 一起結束};
 \end{tikzpicture}
 \end{figbox}
-\figcaption[ctx 的節點與 parent]{\code{demo/ctxtree} 建立的五個節點。每個節點只指向自己的 parent（灰色箭頭）。}
+\figcaption[ctx 的節點與 parent]{\code{demo/ctx/02-tree} 建立的五個節點。每個節點只指向自己的 parent（灰色箭頭）。}
 
 這個結構帶來三個性質：
 
@@ -376,27 +376,27 @@ if err := g.Wait(); err != nil { // 其中一個失敗，另一個的 ctx 也會
 % ============================================================
 \blk{實測}
 
-這一章用到四個程式。\code{demo/} 底下的兩個只用標準函式庫，另外兩個是測 Kratos 和 Webhook 時看到的結果。
+這一章用到四個程式。\code{demo/ctx/} 底下的兩個只用標準函式庫，另外兩個是測 Kratos 和 Webhook 時看到的結果。
 
 \begin{tbl}[四個實驗]
-\begin{xltabular}{\linewidth}{@{}P{3.0cm}P{5.4cm}L@{}}
+\begin{xltabular}{\linewidth}{@{}P{4.1cm}P{4.9cm}L@{}}
 \toprule
 \hd{程式} & \hd{做了什麼} & \hd{結果} \\
 \midrule
 \endhead
-\code{demo/ctxpass} & deadline 1 秒，三層 function 依序往下呼叫，前兩層各花 300 ms，最後一層等一個 2 秒的查詢 & 三層看到的剩餘時間是 1 s、700 ms、400 ms。整體在 1 秒結束，得到 \code{context deadline exceeded}。把 ctx 傳給一個 function 100 萬次，平均每次約 1 ns \\*
-\code{demo/ctxtree} & 依序衍生出四層 ctx，印出每一層的 deadline、資料和 \code{Err()} & 見下面的輸出 \\*
-\code{kratos/04-timeout} & server 的 timeout 設成 1 秒。兩個 handler 都要 3 秒：一個用 \code{time.Sleep}，一個用 \code{select} 同時等 \code{ctx.Done()} & 不看 ctx 的跑了 3.001 秒，回 200。看 ctx 的在 1.001 秒結束，回 500，訊息是 \code{context deadline exceeded} \\*
-\code{open/04-sender}，\code{mode=reqctx} & handler 裡開一個 goroutine 送 Webhook，直接用 request 的 ctx & API 在 0.56 ms 回應。goroutine 送出時得到 \code{context canceled}，對方什麼都沒收到 \\
+\code{demo/ctx/01-pass} & deadline 1 秒，三層 function 依序往下呼叫，前兩層各花 300 ms，最後一層等一個 2 秒的查詢 & 三層看到的剩餘時間是 1 s、700 ms、400 ms。整體在 1 秒結束，得到 \code{context deadline exceeded}。把 ctx 傳給一個 function 100 萬次，平均每次約 1 ns \\*
+\code{demo/ctx/02-tree} & 依序衍生出四層 ctx，印出每一層的 deadline、資料和 \code{Err()} & 見下面的輸出 \\*
+\code{demo/kratos/04-timeout} & server 的 timeout 設成 1 秒。兩個 handler 都要 3 秒：一個用 \code{time.Sleep}，一個用 \code{select} 同時等 \code{ctx.Done()} & 不看 ctx 的跑了 3.001 秒，回 200。看 ctx 的在 1.001 秒結束，回 500，訊息是 \code{context deadline exceeded} \\*
+\code{demo/open/04-sender}，\code{mode=reqctx} & handler 裡開一個 goroutine 送 Webhook，直接用 request 的 ctx & API 在 0.56 ms 回應。goroutine 送出時得到 \code{context canceled}，對方什麼都沒收到 \\
 \bottomrule
 \end{xltabular}
 \end{tbl}
 
-\textbf{timeout 只是通知。}\code{kratos/04-timeout} 的兩個 handler 拿到的 ctx 都有 1 秒的 deadline，差別只在有沒有人去看。用 \code{time.Sleep} 的那個完全不受影響，跑滿 3 秒還回了 200。回 500 的那個也不是框架把它停掉的：是它自己發現 ctx 結束了，把 \code{ctx.Err()} 當成 error 回傳，框架再把這個 error 轉成 500。
+\textbf{timeout 只是通知。}在 \code{demo/kratos/04-timeout} 裡，兩個 handler 拿到的 ctx 都有 1 秒的 deadline，差別只在有沒有人去看。用 \code{time.Sleep} 的那個完全不受影響，跑滿 3 秒還回了 200。回 500 的那個也不是框架把它停掉的：是它自己發現 ctx 結束了，把 \code{ctx.Err()} 當成 error 回傳，框架再把這個 error 轉成 500。
 
 \textbf{handler return 之後，ctx 就不能用了。}\code{mode=reqctx} 的 API 很快就回應，但 Webhook 一次都沒有送出去。送的那個 goroutine 還來不及把 request 送出去，ctx 已經被取消。
 
-\textbf{\code{demo/ctxtree} 的輸出。}c1 的 deadline 是 1 秒，c2 加上 trace，c3 加上 user，c4 的 deadline 是 100 ms。
+\textbf{\code{demo/ctx/02-tree} 的輸出。}c1 的 deadline 是 1 秒，c2 加上 trace，c3 加上 user，c4 的 deadline 是 100 ms。
 
 \begin{codeout}
 == 剛建立 ==
@@ -471,7 +471,7 @@ c1 和 c3 的 deadline 還有 850 ms，\code{Err()} 卻已經有值 & 被取消�
      {handler return 之後，這個 ctx 就被取消。實測用它送 Webhook，得到 \code{context canceled}，一次都沒有送出去。}
 
 \myth{deadline 還沒到，ctx 就還能用。}
-     {ctx 也可能是被取消的。\code{demo/ctxtree} 裡 c1 被取消時 deadline 還有 850 ms。要用 \code{ctx.Err()} 或 \code{ctx.Done()} 判斷。}
+     {ctx 也可能是被取消的。\code{demo/ctx/02-tree} 裡 c1 被取消時 deadline 還有 850 ms。要用 \code{ctx.Err()} 或 \code{ctx.Done()} 判斷。}
 
 \myth{需要 HTTP 的資訊時，就把框架自己的 Context 型別一路傳到最底下。}
      {往下傳的一律是標準的 \code{context.Context}。把框架的型別傳進 business logic，business logic 就被綁在 HTTP 上，gRPC 和 unit test 都沒辦法呼叫它。}

@@ -284,9 +284,9 @@ TTL 加上隨機值 & 重新載入時大量的 key 在同一刻寫入，TTL 都�
 
 環境和\chref{ch:mysql-pool}{18}相同，Redis 是 7（Docker）。
 
-\code{store/04-cache} 在查詢使用者的 repo 加上 cache-aside。為了看得出差別，DB 的查詢故意多等 50 ms。TTL 是 30 秒，DB 的 pool 上限是 20。
+\code{demo/store/04-cache} 在查詢使用者的 repo 加上 cache-aside。為了看得出差別，DB 的查詢故意多等 50 ms。TTL 是 30 秒，DB 的 pool 上限是 20。
 
-\begin{tbl}[\code{store/04-cache}]
+\begin{tbl}[\code{demo/store/04-cache}]
 \begin{xltabular}{\linewidth}{@{}P{5.2cm}L@{}}
 \toprule
 \hd{做了什麼} & \hd{結果} \\
@@ -314,9 +314,9 @@ TTL 加上隨機值 & 重新載入時大量的 key 在同一刻寫入，TTL 都�
 
 \textbf{降級成功，但是不等於沒事。}Redis 停掉之後 request 仍然成功，但花了 855.5 ms：命中是 0.2 ms，沒有命中是 51 ms，Redis 掛掉是 855 ms。多出來的大約 800 ms 花在嘗試連上 Redis。而且這時全部的流量都落在 DB 上。
 
-\code{store/05-stampede} 模擬一個熱門的 key 剛好過期：200 個 request 同時到達，重新載入要一個 0.2 秒的 DB 查詢，pool 的上限是 20。程式會數 DB 實際被查了幾次。
+\code{demo/store/05-stampede} 模擬一個熱門的 key 剛好過期：200 個 request 同時到達，重新載入要一個 0.2 秒的 DB 查詢，pool 的上限是 20。程式會數 DB 實際被查了幾次。
 
-\begin{tbl}[\code{store/05-stampede}]
+\begin{tbl}[\code{demo/store/05-stampede}]
 \begin{xltabular}{\linewidth}{@{}P{3.4cm}LL@{}}
 \toprule
  & \hd{一般的寫法} & \hd{singleflight} \\

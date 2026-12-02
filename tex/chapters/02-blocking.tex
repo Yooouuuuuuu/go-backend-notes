@@ -313,7 +313,7 @@ Go 1.27 起，\code{runtime/pprof} 多了一個 \code{goroutineleak} profile，H
 % ============================================================
 \blk{實測}
 
-環境是 20 個 logical CPU、Go 1.27.3。程式是 \code{gmp/05-blocking/main.go}，只能在 Linux 和 macOS 上執行。它開 200 個 G，用三種方式讓它們停下來等，1 秒後印出 G 和 thread 的數量。thread 的數量用 \code{pprof.Lookup("threadcreate").Count()} 取得。
+環境是 20 個 logical CPU、Go 1.27.3。程式是 \code{demo/gmp/05-blocking/main.go}，只能在 Linux 和 macOS 上執行。它開 200 個 G，用三種方式讓它們停下來等，1 秒後印出 G 和 thread 的數量。thread 的數量用 \code{pprof.Lookup("threadcreate").Count()} 取得。
 
 \begin{tbl}
 \begin{xltabular}{\linewidth}{@{}P{1.6cm}LP{2.6cm}P{2.6cm}@{}}
@@ -352,7 +352,7 @@ goroutine dump 裡的狀態 & 讓 G 分別停在各種等待上，印出 gorouti
 \end{xltabular}
 \end{tbl}
 
-\code{gmp/00-runtime} 的第 4 段示範了 \code{LockOSThread}：一個 G 反覆睡了又醒 2000 次，記下自己在幾個不同的 thread 上跑過。沒有綁定時，它在好幾個不同的 thread 上跑過；綁定之後只有 1 個。
+\code{demo/gmp/00-runtime} 的第 4 段示範了 \code{LockOSThread}：一個 G 反覆睡了又醒 2000 次，記下自己在幾個不同的 thread 上跑過。沒有綁定時，它在好幾個不同的 thread 上跑過；綁定之後只有 1 個。
 
 % ============================================================
 \blk{常見誤解}

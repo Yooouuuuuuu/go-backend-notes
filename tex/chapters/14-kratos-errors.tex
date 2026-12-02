@@ -215,9 +215,9 @@ pprof 會暴露程式內部的資訊，不能對外公開。這個問題的編�
 % ============================================================
 \blk{實測}
 
-版本是 Kratos v2.9.2。\code{kratos/03-errors} 的 handler 依名字回傳不同的結果，可以切換成自訂的 ErrorEncoder。\code{open/01-envelope} 可以切換成預設的格式，或是\chref{ch:api-design}{5}那一套統一的格式。
+版本是 Kratos v2.9.2。\code{demo/kratos/03-errors} 的 handler 依名字回傳不同的結果，可以切換成自訂的 ErrorEncoder。\code{demo/open/01-envelope} 可以切換成預設的格式，或是\chref{ch:api-design}{5}那一套統一的格式。
 
-\begin{tbl}[\code{kratos/03-errors}：預設的 ErrorEncoder 與自訂的]
+\begin{tbl}[\code{demo/kratos/03-errors}：預設的 ErrorEncoder 與自訂的]
 \begin{xltabular}{\linewidth}{@{}P{3.4cm}LL@{}}
 \toprule
 \hd{handler 做了什麼} & \hd{預設} & \hd{自訂，遮蔽 5xx} \\
@@ -234,7 +234,7 @@ panic & 500，\code{UNKNOWN}，\code*{unknown request error} & 500，\code{INTER
 
 \textbf{panic 不會洩漏，service 也不會停。}recovery 接住之後回固定的內容，panic 的訊息和 stack 只寫在 server 的 log。之後的 request 照常處理。
 
-\begin{tbl}[\code{open/01-envelope}：預設的格式與統一的格式]
+\begin{tbl}[\code{demo/open/01-envelope}：預設的格式與統一的格式]
 \begin{xltabular}{\linewidth}{@{}P{3.4cm}LL@{}}
 \toprule
 \hd{request} & \hd{預設} & \hd{統一的格式} \\
@@ -256,16 +256,16 @@ panic & 500，\code{UNKNOWN}，\code*{unknown request error} & 500，\code{INTER
 其他幾個程式裡看到的同一件事：
 
 \begin{tbl}
-\begin{xltabular}{\linewidth}{@{}P{3.4cm}P{5.6cm}L@{}}
+\begin{xltabular}{\linewidth}{@{}P{4.1cm}P{5.2cm}L@{}}
 \toprule
 \hd{程式} & \hd{情況} & \hd{預設的 response} \\
 \midrule
 \endhead
-\code{kratos/04-timeout} & handler 發現 ctx 到期，回傳 \code{ctx.Err()} & 500，\code{reason} 是空的，\code*{context deadline exceeded} \\*
-\code{store/01-crud} & 停掉 MySQL 之後查詢 & 500，\code{reason} 是空的，\code*{dial tcp 127.0.0.1:3306: connect: connection refused} \\
-\code{store/02-pool} & connection pool 的上限比 MySQL 允許的多 & 500，\code{reason} 是空的，\code*{Error 1040: Too many connections} \\
-\code{store/01-crud} & 新增重複的名稱，data 層有轉換 & 409 \code{NAME_TAKEN} \\*
-\code{store/01-crud} & 查不存在的 ID，data 層有轉換 & 404 \code{USER_NOT_FOUND} \\
+\code{demo/kratos/04-timeout} & handler 發現 ctx 到期，回傳 \code{ctx.Err()} & 500，\code{reason} 是空的，\code*{context deadline exceeded} \\*
+\code{demo/store/01-crud} & 停掉 MySQL 之後查詢 & 500，\code{reason} 是空的，\code*{dial tcp 127.0.0.1:3306: connect: connection refused} \\
+\code{demo/store/02-pool} & connection pool 的上限比 MySQL 允許的多 & 500，\code{reason} 是空的，\code*{Error 1040: Too many connections} \\
+\code{demo/store/01-crud} & 新增重複的名稱，data 層有轉換 & 409 \code{NAME_TAKEN} \\*
+\code{demo/store/01-crud} & 查不存在的 ID，data 層有轉換 & 404 \code{USER_NOT_FOUND} \\
 \bottomrule
 \end{xltabular}
 \end{tbl}

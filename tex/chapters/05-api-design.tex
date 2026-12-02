@@ -251,7 +251,7 @@ enum & 有意義的字串，例如 \code{"PAID"} & 數字要查表才知道意�
 % ============================================================
 \blk{實測}
 
-程式是 \code{open/01-envelope/main.go}。它有 55 筆寫在程式裡的假資料，不需要 DB，所有的 response 都走同一個格式：成功時包一層，錯誤時是上面那四個欄位。HTTP server 用的是 Kratos v2.9.2；Kratos 預設的格式長什麼樣，在\chref{ch:kratos-errors}{14}。
+程式是 \code{demo/open/01-envelope/main.go}。它有 55 筆寫在程式裡的假資料，不需要 DB，所有的 response 都走同一個格式：成功時包一層，錯誤時是上面那四個欄位。HTTP server 用的是 Kratos v2.9.2；Kratos 預設的格式長什麼樣，在\chref{ch:kratos-errors}{14}。
 
 \begin{tbl}[五種 request 的結果]
 \begin{xltabular}{\linewidth}{@{}P{4.6cm}P{1.6cm}L@{}}

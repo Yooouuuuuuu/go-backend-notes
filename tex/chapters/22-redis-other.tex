@@ -267,18 +267,18 @@ stream & 只能往後加的 log，可以讓好幾個 consumer 分著讀 & 輕量
 下面的結果來自前面各章的程式，環境是 Redis 7（Docker）、go-redis v9。這裡把它們放在一起，看的是 Redis 在每一種用途裡做了什麼。
 
 \begin{tbl}
-\begin{xltabular}{\linewidth}{@{}P{2.4cm}P{2.8cm}P{4.6cm}L@{}}
+\begin{xltabular}{\linewidth}{@{}P{2.4cm}P{3.9cm}P{3.9cm}L@{}}
 \toprule
 \hd{用途} & \hd{程式} & \hd{做了什麼} & \hd{結果} \\
 \midrule
 \endhead
-nonce & \code{open/02-secure} & 同一個簽好的 request 原樣送三次 & 第一次 200，後兩次 401 \code{REPLAYED}。只建立了一筆訂單 \\*
-nonce & \code{open/02-secure} & 總共送了 10 個 request，其中 2 個通過驗簽 & Redis 裡只有 2 筆 nonce。TTL 是 287 秒，也就是 5 分鐘減掉已經過去的時間 \\
-idempotency & \code{open/03-idem} & 同一個 key，20 個 request 同時送 & 1 個 200，19 個 409。只建立了一筆訂單 \\
-idempotency & \code{open/03-idem} & 同一個 key，內容不同 & 422 \code{IDEMPOTENCY_KEY_REUSED} \\
-rate limit & \code{open/03-idem} & 一個接入方連續送 50 次，上限是每 10 秒 30 次 & 30 個 200，20 個 429。另一個接入方不受影響 \\
-Webhook 去重 & \code{open/04-receiver} & 同一個 event 被送了兩次 & 第二次判斷是重複的，回 200，沒有再處理一次 \\*
-cache & \code{store/04-cache} & 停掉 Redis 之後查詢 & 成功，資料來自 DB，855.5 ms \\
+nonce & \code{demo/open/02-secure} & 同一個簽好的 request 原樣送三次 & 第一次 200，後兩次 401 \code{REPLAYED}。只建立了一筆訂單 \\*
+nonce & \code{demo/open/02-secure} & 總共送了 10 個 request，其中 2 個通過驗簽 & Redis 裡只有 2 筆 nonce。TTL 是 287 秒，也就是 5 分鐘減掉已經過去的時間 \\
+idempotency & \code{demo/open/03-idem} & 同一個 key，20 個 request 同時送 & 1 個 200，19 個 409。只建立了一筆訂單 \\
+idempotency & \code{demo/open/03-idem} & 同一個 key，內容不同 & 422 \code{IDEMPOTENCY_KEY_REUSED} \\
+rate limit & \code{demo/open/03-idem} & 一個接入方連續送 50 次，上限是每 10 秒 30 次 & 30 個 200，20 個 429。另一個接入方不受影響 \\
+Webhook 去重 & \code{demo/open/04-receiver} & 同一個 event 被送了兩次 & 第二次判斷是重複的，回 200，沒有再處理一次 \\*
+cache & \code{demo/store/04-cache} & 停掉 Redis 之後查詢 & 成功，資料來自 DB，855.5 ms \\
 \bottomrule
 \end{xltabular}
 \end{tbl}

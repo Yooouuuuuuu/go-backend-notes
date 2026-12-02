@@ -331,7 +331,7 @@ metadata 的 key 用前綴決定傳多遠：
 
 \textbf{範本會跟著最新的版本走。}要建立 v2 的專案，不能只靠安裝 v2 的工具。兩個版本的差別在附錄 C。
 
-\textbf{換掉 data，biz 不用改。}\code{store/01-crud} 用手寫的 SQL 實作 repo；\code{store/01-crud-gorm} 和 \code{store/01-crud-ent} 把 data 層換成兩種 ORM，各用自己的 table。三個版本的 biz 完全相同，只有 data 的實作和 \code{main} 的組裝不一樣。
+\textbf{換掉 data，biz 不用改。}\code{demo/store/01-crud} 用手寫的 SQL 實作 repo；\code{demo/store/01-crud-gorm} 和 \code{demo/store/01-crud-ent} 把 data 層換成兩種 ORM，各用自己的 table。三個版本的 biz 完全相同，只有 data 的實作和 \code{main} 的組裝不一樣。
 
 \begin{tbl}[三種 data 的實作送出的 SQL]
 \begin{xltabular}{\linewidth}{@{}P{2.4cm}LLL@{}}

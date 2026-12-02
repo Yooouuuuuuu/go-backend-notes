@@ -256,7 +256,7 @@ deadlock 在同時寫入很多的系統裡沒辦法完全避免，所以程式�
 % ============================================================
 \blk{實測}
 
-程式是 \code{store/06-stock}，環境和\chref{ch:mysql-pool}{18}相同。庫存是 100，用 50 個同時的連線送出 300 個購買的 request。正確的結果是剛好賣出 100 個，另外 200 個得到「已經賣完」的 409。三種寫法各跑一次。
+程式是 \code{demo/store/06-stock}，環境和\chref{ch:mysql-pool}{18}相同。庫存是 100，用 50 個同時的連線送出 300 個購買的 request。正確的結果是剛好賣出 100 個，另外 200 個得到「已經賣完」的 409。三種寫法各跑一次。
 
 \begin{tbl}
 \begin{xltabular}{\linewidth}{@{}P{2.6cm}LLL@{}}
@@ -283,7 +283,7 @@ p50 & 1 ms & 3 ms & 9 ms \\
 
 先讀後寫的 695 ms 不能直接和另外兩個比較。它是程式啟動之後的第一輪，pool 裡還沒有連線；而且它多做了 49 次寫入。
 
-\code{store/01-crud} 的 \code{name} 欄位有 unique index：
+\code{demo/store/01-crud} 的 \code{name} 欄位有 unique index：
 
 \begin{tbl}
 \begin{xltabular}{\linewidth}{@{}P{5.2cm}L@{}}

@@ -330,23 +330,23 @@ Kratos 的 HTTP handler 拿到的 \code{Context} 是一個 interface，定義的
 % ============================================================
 \blk{實測}
 
-程式在 \code{kratos/} 底下，每個都是單一檔案，手寫了原本由 proto 產生的那段 handler，所以看得到每一步。版本是 Kratos v2.9.2。
+程式在 \code{demo/kratos/} 底下，每個都是單一檔案，手寫了原本由 proto 產生的那段 handler，所以看得到每一步。版本是 Kratos v2.9.2。
 
 \begin{tbl}[四個實驗]
-\begin{xltabular}{\linewidth}{@{}P{3.3cm}P{5.0cm}L@{}}
+\begin{xltabular}{\linewidth}{@{}P{4.3cm}P{4.6cm}L@{}}
 \toprule
 \hd{程式} & \hd{做了什麼} & \hd{結果} \\
 \midrule
 \endhead
-\code{kratos/01-hello} & 最小的 HTTP service，一個 route & \code*{/hello/kratos} 回 200 的 JSON。不存在的 path 回 404，內容是純文字的 \code*{404 page not found} \\*
-\code{kratos/02-onion} & 一個 Filter，加上四個 middleware：A、B、gate、C。gate 遇到特定的名字就擋下 & 見下面的輸出 \\*
-\code{kratos/04-timeout} & server 的 timeout 是 1 秒，兩個 handler 都要 3 秒 & 兩個 handler 看到的 ctx 都還剩 1 秒。不看 ctx 的跑了 3.001 秒，回 200；看 ctx 的在 1.001 秒結束，回 500 \\*
-\code{kratos/05-selector} & 認證的 middleware 用 selector 排除登入 & 不帶 token 打 \code{/login} 回 200；不帶 token 打 \code{/profile} 回 401 \code{UNAUTHORIZED}；帶 token 回 200 \\
+\code{demo/kratos/01-hello} & 最小的 HTTP service，一個 route & \code*{/hello/kratos} 回 200 的 JSON。不存在的 path 回 404，內容是純文字的 \code*{404 page not found} \\*
+\code{demo/kratos/02-onion} & 一個 Filter，加上四個 middleware：A、B、gate、C。gate 遇到特定的名字就擋下 & 見下面的輸出 \\*
+\code{demo/kratos/04-timeout} & server 的 timeout 是 1 秒，兩個 handler 都要 3 秒 & 兩個 handler 看到的 ctx 都還剩 1 秒。不看 ctx 的跑了 3.001 秒，回 200；看 ctx 的在 1.001 秒結束，回 500 \\*
+\code{demo/kratos/05-selector} & 認證的 middleware 用 selector 排除登入 & 不帶 token 打 \code{/login} 回 200；不帶 token 打 \code{/profile} 回 401 \code{UNAUTHORIZED}；帶 token 回 200 \\
 \bottomrule
 \end{xltabular}
 \end{tbl}
 
-\code{kratos/02-onion} 正常的 request，server 印出的順序：
+\code{demo/kratos/02-onion} 正常的 request，server 印出的順序：
 
 \begin{codeout}
 Filter 前半： GET /hello/kratos
@@ -376,7 +376,7 @@ Filter 後半
 
 \textbf{被擋下的 request，外面的層還是看得到。}gate 擋下之後，C 和 service 完全沒有執行；A 和 B 仍然執行了後半，而且拿到了那個 error。
 
-\textbf{不存在的 path 不會經過 middleware。}\code{kratos/01-hello} 的 404 是純文字，不是 Kratos 的錯誤格式，因為它在比對 route 的時候就結束了，沒有進到 middleware 和 ErrorEncoder。
+\textbf{不存在的 path 不會經過 middleware。}\code{demo/kratos/01-hello} 的 404 是純文字，不是 Kratos 的錯誤格式，因為它在比對 route 的時候就結束了，沒有進到 middleware 和 ErrorEncoder。
 
 \textbf{timeout 沒有停掉任何東西。}兩個 handler 拿到的 ctx 完全一樣，唯一的差別是等待的時候有沒有看它。
 
@@ -384,7 +384,7 @@ Filter 後半
 
 另外用 \code*{go doc} 看了 v2.9.2 的 HTTP \code{Context}：定義的第一行是 \code{context.Context}，後面是 \code{Vars()}、\code{Query()}、\code{Request()}、\code{Middleware()}、\code{Result()} 等 method。
 
-\code{kratos/03-errors} 故意讓 handler panic，recovery 印出的 stack 由下往上讀，就是這一章的那幾步：
+\code{demo/kratos/03-errors} 故意讓 handler panic，recovery 印出的 stack 由下往上讀，就是這一章的那幾步：
 
 \begin{tbl}
 \begin{xltabular}{\linewidth}{@{}P{6.6cm}L@{}}

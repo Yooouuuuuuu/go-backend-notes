@@ -17,7 +17,7 @@ Redis & 7，用 Docker 執行 \\
 MySQL 的 driver & \code{github.com/go-sql-driver/mysql} \\
 Redis 的 client & \code{github.com/redis/go-redis/v9} \\
 singleflight & \code{golang.org/x/sync/singleflight} \\*
-ORM & GORM 和 ent，只用在 \code{store/01-crud-gorm} 和 \code{store/01-crud-ent} \\
+ORM & GORM 和 ent，只用在 \code{demo/store/01-crud-gorm} 和 \code{demo/store/01-crud-ent} \\
 \bottomrule
 \end{xltabular}
 \end{tbl}
@@ -55,9 +55,9 @@ MySQL 的 container 用的是 UTC。資料裡的時間會比本機的時間早 8
 \section{執行程式}
 
 \begin{codesh}
-go run ./gmp/01-count          # 直接執行
-go run ./store/02-pool 50      # 有些程式接受參數，這裡是 pool 的上限
-go build -o bin/load ./store/load   # 壓力測試的工具先編譯好，計時才不會包含編譯的時間
+go run ./demo/gmp/01-count          # 直接執行
+go run ./demo/store/02-pool 50      # 有些程式接受參數，這裡是 pool 的上限
+go build -o bin/load ./demo/store/load   # 壓力測試的工具先編譯，計時才不含編譯的時間
 ./bin/load -url "http://127.0.0.1:8000/slow" -c 200 -n 600
 \end{codesh}
 
@@ -81,7 +81,7 @@ ent 的程式碼產生器在 Go 1.27 上要先升級一個依賴：
 
 \begin{codesh}
 go get golang.org/x/tools@latest
-go run -mod=mod entgo.io/ent/cmd/ent generate ./store/01-crud-ent/ent/schema
+go run -mod=mod entgo.io/ent/cmd/ent generate ./demo/store/01-crud-ent/ent/schema
 \end{codesh}
 
 兩個指令之間不要執行 \code*{go mod tidy}。

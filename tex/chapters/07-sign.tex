@@ -239,7 +239,7 @@ IP 白名單 & server 對 server 的情況可以再加一層 \\*
 % ============================================================
 \blk{實測}
 
-程式是 \code{open/02-secure/main.go}，需要 Redis。timestamp 容許的範圍和 nonce 的 TTL 都是 5 分鐘。client 是 \code{open/call}，它會算簽名，也可以用參數模擬各種攻擊。
+程式是 \code{demo/open/02-secure/main.go}，需要 Redis。timestamp 容許的範圍和 nonce 的 TTL 都是 5 分鐘。client 是 \code{demo/open/call}，它會算簽名，也可以用參數模擬各種攻擊。
 
 \begin{tbl}[八種情況]
 \begin{xltabular}{\linewidth}{@{}P{0.5cm}P{4.6cm}P{4.6cm}L@{}}

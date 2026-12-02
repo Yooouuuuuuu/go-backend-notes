@@ -179,7 +179,7 @@ Webhook 要求接收方有一個可以從外面連進來的網址，所以只適
 % ============================================================
 \blk{實測}
 
-有兩個程式，分別扮演兩邊。\code{open/04-sender} 是送出方，付款的 API 回應之後在背景送出通知；每次嘗試的 timeout 是 2 秒，最多試 4 次，間隔是 1、2、4 秒，背景的 worker 有 2 個。\code{open/04-receiver} 是接收方，用 Redis 記錄處理過的 event ID，可以切換成正常、先失敗兩次、回應很慢三種模式。
+有兩個程式，分別扮演兩邊。\code{demo/open/04-sender} 是送出方，付款的 API 回應之後在背景送出通知；每次嘗試的 timeout 是 2 秒，最多試 4 次，間隔是 1、2、4 秒，背景的 worker 有 2 個。\code{demo/open/04-receiver} 是接收方，用 Redis 記錄處理過的 event ID，可以切換成正常、先失敗兩次、回應很慢三種模式。
 
 \begin{tbl}[六種情況]
 \begin{xltabular}{\linewidth}{@{}P{0.4cm}P{3.8cm}P{2.0cm}P{4.6cm}L@{}}

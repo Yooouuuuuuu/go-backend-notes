@@ -252,9 +252,9 @@ ORM 省下的是重複的 CRUD。複雜的查詢、需要指定 index 的查詢�
 % ============================================================
 \blk{實測}
 
-環境是 20 個 logical CPU、Go 1.27.3、MySQL 8.4（Docker），HTTP server 是 Kratos v2.9.2。程式在 \code{store/} 底下，每個程式每秒印出 goroutine 的數量、thread 的數量，以及 \code{db.Stats()}。壓力測試用 \code{store/load}。沒有 request 的時候，goroutine 是 9 個，thread 是 10 個。
+環境是 20 個 logical CPU、Go 1.27.3、MySQL 8.4（Docker），HTTP server 是 Kratos v2.9.2。程式在 \code{demo/store/} 底下，每個程式每秒印出 goroutine 的數量、thread 的數量，以及 \code{db.Stats()}。壓力測試用 \code{demo/store/load}。沒有 request 的時候，goroutine 是 9 個，thread 是 10 個。
 
-\begin{tbl}[\code{store/01-crud}：基本的新增與查詢]
+\begin{tbl}[\code{demo/store/01-crud}：基本的新增與查詢]
 \begin{xltabular}{\linewidth}{@{}P{5.6cm}L@{}}
 \toprule
 \hd{做了什麼} & \hd{結果} \\
@@ -275,9 +275,9 @@ ORM 省下的是重複的 CRUD。複雜的查詢、需要指定 index 的查詢�
 
 \textbf{pool 會自己恢復。}MySQL 重啟之後，不需要重啟 service。
 
-\code{store/02-pool} 的每個 request 執行一個固定花 0.1 秒的查詢。用 200 個同時的連線送出 600 個 request，只改 pool 的上限。
+\code{demo/store/02-pool} 的每個 request 執行一個固定花 0.1 秒的查詢。用 200 個同時的連線送出 600 個 request，只改 pool 的上限。
 
-\begin{tbl}[\code{store/02-pool}：pool 的上限與 throughput]
+\begin{tbl}[\code{demo/store/02-pool}：pool 的上限與 throughput]
 \begin{xltabular}{\linewidth}{@{}P{4.6cm}LLL@{}}
 \toprule
  & \hd{上限 5} & \hd{上限 50} & \hd{上限 300} \\
@@ -306,9 +306,9 @@ goroutine（結束後） & 13 & 58 & 160 \\*
 
 \textbf{上限 300 撞到了 MySQL 的上限。}程式想開 200 條連線，MySQL 開到 152 條就拒絕了：\code{max_connections} 的 151，加上保留給管理者的 1 條。被拒絕的 request 得到 500，內容是 \code*{Error 1040: Too many connections}。
 
-\code{store/03-timeout} 的 server timeout 是 1 秒，查詢要 3 秒，pool 的上限是 5，一次送 20 個 request。兩個 path 執行同一個 SQL，差別只在有沒有把 ctx 傳給查詢。
+\code{demo/store/03-timeout} 的 server timeout 是 1 秒，查詢要 3 秒，pool 的上限是 5，一次送 20 個 request。兩個 path 執行同一個 SQL，差別只在有沒有把 ctx 傳給查詢。
 
-\begin{tbl}[\code{store/03-timeout}：有沒有傳 ctx]
+\begin{tbl}[\code{demo/store/03-timeout}：有沒有傳 ctx]
 \begin{xltabular}{\linewidth}{@{}P{3.6cm}LL@{}}
 \toprule
  & \hd{有傳 ctx} & \hd{沒有傳 ctx} \\
