@@ -1,0 +1,244 @@
+\chapter{Kratos：從 proto 產生程式碼}
+\label{ch:kratos-proto}
+
+\begin{gist}
+在 Kratos 的專案裡，API 只定義在 \code{.proto} 檔。寫好定義之後執行產生的工具，會得到四樣東西：資料的 struct、gRPC 的程式碼、HTTP 的 route 和 handler、OpenAPI 的規格檔。每一樣由一個外掛負責。
+
+產生出來的檔案不要手改，下次產生就會被蓋掉。自己要寫的只有一件事：在 service 層實作產生出來的 interface。同一份實作會同時註冊到 HTTP 和 gRPC 的 server。
+\end{gist}
+
+% ============================================================
+\blk{原理}
+
+\section{一份 proto 的讀法}
+
+\begin{codego}
+syntax = "proto3";
+package helloworld.v1;
+
+import "google/api/annotations.proto";
+option go_package = "helloworld/api/helloworld/v1;v1";
+
+service Greeter {
+  rpc SayHello (HelloRequest) returns (HelloReply) {
+    option (google.api.http) = {
+      get: "/helloworld/{name}"
+    };
+  }
+}
+
+message HelloRequest {
+  string name = 1;
+}
+
+message HelloReply {
+  string message = 1;
+}
+\end{codego}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{5.6cm}L@{}}
+\toprule
+\hd{內容} & \hd{意思} \\
+\midrule
+\endhead
+\code*{package helloworld.v1} & proto 的 namespace，習慣帶著版本 \\*
+\code*{service Greeter} & 一個 service，會產生一個 Go 的 interface \\
+\code*{rpc SayHello(...) returns (...)} & 一個 rpc，會變成 interface 裡的一個 method \\
+\code*{option (google.api.http)} & 這個 rpc 對應的 HTTP method 和 path。\code{{name}} 對應 request 裡叫 \code{name} 的欄位 \\
+\code{message} & 資料的結構，會產生一個 Go 的 struct \\*
+\code*{= 1} & 欄位的編號，用在 binary 的編碼裡。上線之後不能改，刪掉的編號也不能重用（\chref{ch:api-spec}{6}） \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+沒有寫 \code{google.api.http} 的 rpc 只會有 gRPC，不會有 HTTP 的 route。所以「哪些 rpc 對外開放」是在 proto 裡決定的。
+
+\section{四個外掛}
+
+產生程式碼的工具是 \code{protoc} 或 \code{buf}，它們本身不產生任何語言的程式碼，而是呼叫外掛。Kratos 的專案用到四個：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.4cm}P{4.0cm}LP{2.6cm}@{}}
+\toprule
+\hd{外掛} & \hd{產生的檔案} & \hd{內容} & \hd{來自} \\
+\midrule
+\endhead
+\code{protoc-gen-go} & \code{greeter.pb.go} & message 對應的 struct，以及編碼的程式碼 & Go 的 protobuf 專案 \\*
+\code{protoc-gen-go-grpc} & \code{greeter_grpc.pb.go} & gRPC 的 server interface 與 client & gRPC 專案 \\*
+\code{protoc-gen-go-http} & \code{greeter_http.pb.go} & HTTP 的 route、參數的 decode、HTTP 的 client & Kratos \\*
+\code{protoc-gen-openapi} & \code{openapi.yaml} & OpenAPI 的規格檔 & Google 的 gnostic 專案 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+只有第三個是 Kratos 自己的。規格檔是 Google 的工具產生的，所以它不知道 Kratos 的錯誤格式，也不知道專案自己加的安全檢查。
+
+用 \code{buf} 的專案，要呼叫哪些外掛寫在 \code{buf.gen.yaml}；用 \code{protoc} 的專案，通常包成 \code*{make api} 這個指令。
+
+\section{產生的 HTTP 程式碼}
+
+\code{greeter_http.pb.go} 裡有三樣東西：
+
+\begin{itemize}
+  \item 一個 interface，列出要實作的 method。
+  \item 一個註冊用的 function，把每個 rpc 的 path 和 handler 接到 HTTP server 上。
+  \item 每個 rpc 一個 handler，做 decode、接上 middleware、呼叫 service、encode。內容在\chref{ch:kratos-request}{13}看過。
+\end{itemize}
+
+proto 裡的 \code{body} 怎麼寫，決定 handler 從哪裡 decode：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.6cm}L@{}}
+\toprule
+\hd{proto 的寫法} & \hd{request 的欄位從哪裡來} \\
+\midrule
+\endhead
+沒有寫 \code{body} & path 裡的變數從 path 來，其他的欄位從 query 來。用在 GET 和 DELETE \\*
+\code{body: "*"} & 整個 message 從 HTTP 的 body 來 \\*
+\code{body: "todo"} & 只有 \code{todo} 這個欄位從 body 來，其他的從 path 和 query 來 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{自己要寫的部分}
+
+在 \code{internal/service} 實作產生出來的 interface：
+
+\begin{codego}
+type GreeterService struct {
+    v1.UnimplementedGreeterServer // 預設的實作
+    uc *biz.GreeterUsecase
+}
+
+func (s *GreeterService) SayHello(
+    ctx context.Context, in *v1.HelloRequest,
+) (*v1.HelloReply, error) {
+    g, err := s.uc.CreateGreeter(ctx, &biz.Greeter{Hello: in.Name})
+    if err != nil {
+        return nil, err
+    }
+    return &v1.HelloReply{Message: "Hello " + g.Hello}, nil
+}
+\end{codego}
+
+struct 裡 embed 的 \code{UnimplementedGreeterServer} 是產生出來的預設實作，每個 method 都回「還沒有實作」的 error。有了它，之後在 proto 新增 rpc，這個 struct 仍然符合 interface，不會 compile 失敗；新的 rpc 在實作之前會回那個 error。
+
+接著在 \code{internal/server} 把它註冊到兩種 server 上：
+
+\begin{codego}
+v1.RegisterGreeterHTTPServer(httpSrv, greeterService)
+v1.RegisterGreeterServer(grpcSrv, greeterService)
+\end{codego}
+
+同一個 \code{greeterService}，HTTP 和 gRPC 共用。
+
+\section{operation 的名字}
+
+每個 rpc 有一個 operation 的名字，格式是 \code*{/package.service/rpc}，例如 \code{/helloworld.v1.Greeter/SayHello}。產生的程式碼裡有對應的常數。
+
+HTTP 的 handler 會在 decode 之後把它記進 ctx；gRPC 本來就用這個名字當路徑。所以 middleware 和 selector 用 operation 寫的規則，兩種協定都適用（\chref{ch:kratos-request}{13}）。
+
+\section{產生的規格檔缺什麼}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.6cm}L@{}}
+\toprule
+\hd{缺少的內容} & \hd{怎麼補} \\
+\midrule
+\endhead
+錯誤的 response & 產生工具預設只寫成功的 response。可以用工具的選項加上預設的錯誤 response，或是在 proto 裡加上 OpenAPI 的標註 \\*
+認證與簽名 & 用 OpenAPI 的標註描述需要哪些 header；算法另外寫在接入的文件裡 \\*
+自己包的那一層 & 如果用 \code{ResponseEncoder} 把成功的 response 包了一層，規格檔不會知道。要在 proto 的 message 裡就定義成包好的樣子，或是在文件裡說明 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+最後一項值得注意：規格檔是從 proto 產生的，encoder 是執行的時候才套用的。兩者之間沒有連結，改了 encoder 的輸出，文件不會跟著變。
+
+\section{不用 proto 也能寫 route}
+
+Kratos 的 HTTP server 可以直接註冊 route，不經過 proto：
+
+\begin{codego}
+r := srv.Route("/")
+r.GET("/hello/{name}", func(ctx khttp.Context) error {
+    name := ctx.Vars().Get("name")
+    return ctx.Result(200, map[string]string{"message": "hello " + name})
+})
+\end{codego}
+
+這份筆記的實驗都是這樣寫的，為的是在一個檔案裡看得到每一步。正式的專案裡，這種寫法只用在 proto 不適合描述的地方，例如要拿原始 body 的 Webhook 接收端（\chref{ch:kratos-webhook}{17}）、健康檢查、檔案上傳。其他的 API 都從 proto 產生，文件才會一致。
+
+% ============================================================
+\blk{實測}
+
+看的是 \code*{kratos new helloworld} 產生的專案，裡面的版本是 Kratos v3.0.0。proto 和規格檔的逐項對照在\chref{ch:api-spec}{6}，這裡只列和工具有關的部分。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{5.2cm}L@{}}
+\toprule
+\hd{要確認的事} & \hd{看到的結果} \\
+\midrule
+\endhead
+用什麼工具產生 & \code{buf}。專案裡有 \code{buf.yaml} 和 \code{buf.gen.yaml} \\*
+\code{buf.gen.yaml} 列了哪些外掛 & 四個：\code{protoc-gen-go}、\code{protoc-gen-go-grpc}、\code{protoc-gen-go-http}、\code{protoc-gen-openapi} \\
+規格檔的版本 & \code{protoc-gen-openapi} v0.7.1，輸出 OpenAPI 3.0.3 \\
+錯誤的 response 有沒有寫進去 & 沒有。設定裡有 \code{default_response=false}，每個操作只有 \code{"200"} \\
+\code{body} 的寫法 & 建立的 rpc 用 \code{body: "todo"}，所以規格檔裡這個操作的 request 格式是 \code{todo.v1.Todo}，不是整個 request message \\*
+範本用的 ORM & ent \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{規格檔不是 Kratos 產生的。}它來自 Google 的外掛，所以裡面沒有任何 Kratos 專屬的資訊。
+
+\textbf{錯誤的 response 是被設定關掉的。}不是工具做不到，而是範本選擇不輸出。
+
+% ============================================================
+\blk{常見誤解}
+
+\myth{proto 只能產生 gRPC 的程式碼。}
+     {加上 \code{google.api.http} 的標註之後，Kratos 的外掛會產生 HTTP 的 route 和 handler。}
+
+\myth{產生的檔案有問題時，直接改它比較快。}
+     {下次產生就被蓋掉。要改的是 proto，或是外掛的設定。}
+
+\myth{HTTP 和 gRPC 要各寫一份實作。}
+     {同一個 service 的 struct 註冊到兩種 server 上。}
+
+\myth{proto 裡定義的 rpc，全部都能從 HTTP 呼叫。}
+     {只有寫了 \code{google.api.http} 的才有 HTTP 的 route。沒寫的只有 gRPC。}
+
+\myth{\code{UnimplementedGreeterServer} 是多餘的，可以拿掉。}
+     {拿掉之後，proto 每新增一個 rpc，service 沒有跟著實作就 compile 不過。保留它，新的 rpc 會先回「還沒有實作」。}
+
+\myth{規格檔是 Kratos 產生的，所以會包含 Kratos 的錯誤格式。}
+     {它是 Google 的外掛產生的。實測的那一份只有成功的 response。}
+
+\myth{改了 ResponseEncoder，文件會自動更新。}
+     {規格檔只看 proto。encoder 是執行時才套用的，兩者沒有關聯。}
+
+\myth{用了 Kratos，所有的 route 都必須從 proto 產生。}
+     {可以直接在 server 上註冊 route。需要原始 body 或不適合用 proto 描述的 API，就這樣寫。}
+
+% ============================================================
+\blk{延伸問答}
+
+\qa{\code{protoc} 和 \code{buf} 差在哪裡？}
+   {兩者做的是同一件事：讀 proto、呼叫外掛。\code{protoc} 是原本的工具，參數全部寫在指令上。\code{buf} 把設定放進檔案，另外提供格式檢查和「新舊版本有沒有不相容的改動」的檢查。}
+
+\qa{產生的程式碼要不要放進版本控制？}
+   {兩種做法都有。放進去，拿到專案就能 compile，也看得到每次改 proto 造成的差異；代價是 diff 變多，以及有人忘了重新產生。不放的話，每個人和 CI 都要裝好同一版的工具。Kratos 的範本是放進去的。}
+
+\qa{想讓成功的 response 包一層，應該在 proto 還是在 encoder 做？}
+   {要讓文件正確，就在 proto 做：每個 rpc 的 response message 定義成包好的樣子。在 encoder 做比較省事，但規格檔和實際的 response 會不一樣，要另外說明。}
+
+\qa{參數的檢查寫在哪裡？}
+   {可以寫在 proto 裡。在欄位上加上檢查規則的標註，例如長度、範圍、格式，再掛上 validate 的 middleware，不合格的 request 在進到 service 之前就被擋下。規則和 API 的定義放在一起，也會出現在文件裡。}
+
+\qa{一個 rpc 可以對應好幾個 HTTP path 嗎？}
+   {可以。\code{google.api.http} 的標註裡可以用 \code{additional_bindings} 加上其他的 path。常見的用途是保留舊的 path，同時提供新的。}
+
+\qa{為什麼設定檔的結構也用 proto 定義？}
+   {為了用同一套工具。設定的欄位、型別、預設的結構定義在 \code{conf.proto}，產生 Go 的 struct；讀設定檔時直接填進去。多一個欄位，改 proto 再重新產生。}

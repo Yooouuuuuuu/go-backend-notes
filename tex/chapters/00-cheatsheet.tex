@@ -1,0 +1,275 @@
+\chapter{Cheat sheet}
+\label{ch:cheatsheet}
+
+這一章只有表格，用來快速查兩種問題：「該選哪一個」和「數字是多少」。每張表的右上角是細節所在的章。
+
+% ============================================================
+\section{Go runtime}
+
+\begin{tbl}[G、M、P 三個角色][\chref{ch:gmp}{1}]
+\begin{xltabular}{\linewidth}{@{}P{1.1cm}P{6.6cm}L@{}}
+\toprule
+\hd{角色} & \hd{是什麼} & \hd{數量由誰決定} \\
+\midrule
+\endhead
+G & goroutine，一個要執行的任務。一開始的 stack 約 2 KB & 程式自己，只受記憶體限制 \\*
+M & OS thread & runtime 視需要建立，預設上限 10000 \\*
+P & 執行 Go 程式碼的名額，帶著一個 local queue & \code{GOMAXPROCS}，預設等於 logical CPU 的數量 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\begin{tbl}[scheduler 裡寫死的數字][\chref{ch:gmp}{1}]
+\begin{xltabular}{\linewidth}{@{}P{1.6cm}L@{}}
+\toprule
+\hd{數字} & \hd{意思} \\
+\midrule
+\endhead
+256 & 每個 P 的 local queue 的容量 \\*
+128 & local queue 空了，從 global queue 一次最多拿幾個；local queue 滿了，一次搬幾個到 global queue \\
+61 & 每排程 61 次，強制先從 global queue 拿一個，避免裡面的 G 一直輪不到 \\
+10 ms & 一個 G 連續執行超過這個時間就會被搶佔。實測的 time slice 約 16 到 20 ms \\*
+10000 & M 的預設上限。超過時程式直接 crash \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\begin{tbl}[goroutine 在等待時，會不會占住 thread][\chref{ch:blocking}{2}]
+\begin{xltabular}{\linewidth}{@{}P{3.7cm}P{4.7cm}P{3.9cm}L@{}}
+\toprule
+\hd{在等什麼} & \hd{例子} & \hd{thread} & \hd{實測} \\
+\midrule
+\endhead
+channel、lock、timer & \code{<-ch}、\code{mu.Lock()}、\code{time.Sleep} & 不會被占住 & 7 → 7 \\*
+網路 & DB、Redis、HTTP、gRPC & 不會被占住，G 掛在 netpoller 上 & 7 → 8 \\*
+blocking syscall、cgo & 讀寫磁碟檔案、呼叫 C 的函式庫 & 會被占住，一個 G 占一個 thread & 7 → 205 \\
+\bottomrule
+\end{xltabular}
+\tblnote{實測欄是 200 個 G 同時進入等待時，thread 數量的變化。}
+\end{tbl}
+
+\begin{tbl}[context 的用法][\chref{ch:context}{3}]
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}L@{}}
+\toprule
+\hd{要做的事} & \hd{寫法} \\
+\midrule
+\endhead
+替某一段加上更短的 timeout & \code{ctx, cancel := context.WithTimeout(ctx, d)}，接著 \code{defer cancel()}。父與子誰先到期就聽誰的 \\*
+判斷為什麼結束 & \code{ctx.Err()}：\code{DeadlineExceeded} 是到期，\code{Canceled} 是被取消 \\*
+背景工作 & 不能用 request 的 ctx，它在 handler return 之後就被取消。改用 \code{context.WithoutCancel(ctx)} 或 \code{context.Background()}，再自己加 timeout \\*
+在 ctx 裡放資料 & 用外部拿不到的型別當 key，只公開存取用的 function。只放 request id、身分這類資料 \\
+\bottomrule
+\end{xltabular}
+\tblnote{ctx 到期只是通知。程式要自己檢查，或呼叫會檢查它的 function，例如 \code{QueryContext}。}
+\end{tbl}
+
+% ============================================================
+\section{API}
+
+\begin{tbl}[HTTP status code 的用法][\chref{ch:api-design}{5}]
+\begin{xltabular}{\linewidth}{@{}P{1.2cm}L@{}}
+\toprule
+\hd{code} & \hd{用在什麼情況} \\
+\midrule
+\endhead
+400 & request 的參數或格式不對，例如亂寫的 page token \\*
+401 & 驗簽失敗、timestamp 過期、request 被重放 \\
+404 & 資源不存在，或 path 不存在 \\
+405 & path 存在，但 method 不對 \\
+409 & 和目前的狀態衝突：unique key 重複、同一個 idempotency key 的第一個 request 還在處理 \\
+422 & 同一個 idempotency key 配上了不同的內容 \\
+429 & 超過 rate limit，同時回 \code{Retry-After} \\
+500 & server 內部的錯誤。對外不給細節，只給 request id \\
+503 & 依賴的元件不能用，例如做安全檢查的 Redis 掛了 \\*
+504 & 處理超過 timeout \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\begin{tbl}[安全的五道防線][\chref{ch:sign}{7}、\chref{ch:idem}{8}]
+\begin{xltabular}{\linewidth}{@{}P{3.1cm}P{4.3cm}L@{}}
+\toprule
+\hd{防線} & \hd{擋什麼} & \hd{怎麼做} \\
+\midrule
+\endhead
+簽名 & 冒充、竄改內容 & HMAC-SHA256，涵蓋 method、path、query、timestamp、nonce、body 的 SHA-256 \\*
+timestamp & 很久以前的 request 被重放 & 和 server 的時間相差超過 5 分鐘就拒絕 \\
+nonce & 5 分鐘以內的重放 & Redis 的 \code{SetNX}，TTL 等於 timestamp 容許的範圍 \\
+idempotency key & 正常的 retry 造成重複下單 & \code{SetNX} 占位，完成後存結果，重複時回上次的結果 \\*
+rate limit & 單一接入方打爆系統 & 每個接入方各自計數 \\
+\bottomrule
+\end{xltabular}
+\tblnote{檢查的順序：查 AppKey、看 timestamp、算簽名，最後才查 nonce。要用到 Redis 的放最後，沒有 secret 的人就碰不到 Redis。}
+\end{tbl}
+
+\begin{tbl}[nonce 與 idempotency key][\chref{ch:sign}{7}、\chref{ch:idem}{8}]
+\begin{xltabular}{\linewidth}{@{}P{2.4cm}LL@{}}
+\toprule
+ & \hd{nonce} & \hd{idempotency key} \\
+\midrule
+\endhead
+目的 & 擋攻擊者重放 & 讓正常的 retry 安全 \\*
+什麼時候換 & 每個 request 都換新的 & 同一個意圖的 retry 用同一個 \\*
+重複時 & 拒絕，回 401 & 回上次的結果，回 200 \\*
+保存多久 & 和 timestamp 容許的範圍相同，5 分鐘 & 比對方可能 retry 的時間長，常見的是 24 小時 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+% ============================================================
+\section{Kratos}
+
+\begin{tbl}[每一件事放在哪裡][\chref{ch:kratos-request}{13}、\chref{ch:kratos-security}{16}]
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}P{4.6cm}L@{}}
+\toprule
+\hd{要做的事} & \hd{放在哪裡} & \hd{原因} \\
+\midrule
+\endhead
+產生 request id & Filter & 找不到 route 的 request 也要有 \\*
+驗簽 & Filter & 要讀原始的 body；不存在的 path 也要驗 \\
+rate limit & middleware & 要先知道是誰；HTTP 與 gRPC 共用 \\
+idempotency & middleware 加 selector & 只套在寫入的 operation 上 \\
+log、recovery、權限 & middleware & 和 transport 無關 \\
+統一成功的格式 & \code{ResponseEncoder} & \\
+統一錯誤的格式、遮蔽內部訊息 & \code{ErrorEncoder} & 預設會把 error message 原樣回給外部 \\*
+404 與 405 的格式 & \code{NotFoundHandler}、 \code{MethodNotAllowedHandler} & 預設是純文字，而且兩種都回 404 \\
+\bottomrule
+\end{xltabular}
+\tblnote{Filter 拿到原始的 HTTP request，在找 route 之前執行。middleware 拿到 decode 之後的物件，找到 route 之後才執行。}
+\end{tbl}
+
+\begin{tbl}[專案的分層][\chref{ch:kratos-layout}{12}]
+\begin{xltabular}{\linewidth}{@{}P{1.6cm}P{7.2cm}L@{}}
+\toprule
+\hd{層} & \hd{負責} & \hd{用的物件} \\
+\midrule
+\endhead
+service & 接 request、轉換格式、呼叫 biz & DTO：對外的 request 與 response \\*
+biz & business logic；定義它需要的 repo interface & DO：業務物件 \\*
+data & 實作 repo interface；接 DB、Redis 或其他 service & PO：對應資料表 \\
+\bottomrule
+\end{xltabular}
+\tblnote{依賴的方向：interface 定義在 biz，由 data 實作。biz 不 import data。}
+\end{tbl}
+
+% ============================================================
+\section{資料層}
+
+\begin{tbl}[connection pool 的三個參數][\chref{ch:mysql-pool}{18}]
+\begin{xltabular}{\linewidth}{@{}P{3.3cm}P{4.2cm}L@{}}
+\toprule
+\hd{參數} & \hd{作用} & \hd{設錯會怎樣} \\
+\midrule
+\endhead
+\code{MaxOpenConns} & 最多開幾條連線 & 太小：request 排隊。太大：超過 MySQL 的 \code{max_connections}，直接報錯 \\*
+\code{MaxIdleConns} & 保留幾條閒置的連線 & 太小：反覆建立與關閉連線 \\*
+\code{ConnMaxLifetime} & 一條連線最多用多久 & 不設：可能用到已經被中間的設備切斷的連線 \\
+\bottomrule
+\end{xltabular}
+\tblnote{上限要用「所有 instance 加起來」去對 MySQL 的 \code{max_connections}（預設 151）。用 \code{db.Stats()} 看排隊次數與等待時間。}
+\end{tbl}
+
+\begin{tbl}[EXPLAIN 要看的欄位][\chref{ch:mysql-query}{20}]
+\begin{xltabular}{\linewidth}{@{}P{1.6cm}L@{}}
+\toprule
+\hd{欄位} & \hd{看什麼} \\
+\midrule
+\endhead
+\code{type} & 由好到壞：\code{const}、\code{eq_ref}、\code{ref}、\code{range}、\code{index}、\code{ALL}。\code{ALL} 是掃整張表 \\*
+\code{key} & 實際用了哪個 index。\code{NULL} 代表沒有用到 \\*
+\code{rows} & 估計要掃多少 rows \\*
+\code{Extra} & \code{Using index} 是 covering index，好。\code{Using filesort} 與 \code{Using temporary} 通常要處理 \\
+\bottomrule
+\end{xltabular}
+\tblnote{讓 index 用不上的寫法：在欄位外面套 function 或做運算；型別不一致造成隱式轉型；\code{LIKE} 的開頭是萬用字元；\code{OR} 的其中一邊沒有 index。}
+\end{tbl}
+
+\begin{tbl}[Redis 的指令與用途][\chref{ch:redis-cache}{21}、\chref{ch:redis-other}{22}]
+\begin{xltabular}{\linewidth}{@{}P{2.6cm}P{5.2cm}L@{}}
+\toprule
+\hd{用途} & \hd{指令} & \hd{key 的樣子} \\
+\midrule
+\endhead
+cache & \code{Get}、帶 TTL 的 \code{Set}、\code{Del} & \code{user:42} \\*
+擋重放 & 帶 TTL 的 \code{SetNX} & \code{nonce:{app}:{nonce}} \\
+idempotency & \code{SetNX} 占位，完成後 \code{Set} 結果 & \code{idem:{app}:{key}} \\
+rate limit & \code{Incr} 加 \code{Expire} & \code{rl:{app}:{window}} \\*
+Webhook 去重 & \code{SetNX} & \code{hook:{event id}} \\
+\bottomrule
+\end{xltabular}
+\tblnote{\code{SetNX} 是「不存在才寫入」，查和寫是同一個 atomic 的操作。拆成「先查再寫」，兩個同時到的 request 都會通過。}
+\end{tbl}
+
+\begin{tbl}[cache 的三個問題][\chref{ch:redis-cache}{21}]
+\begin{xltabular}{\linewidth}{@{}P{1.3cm}P{5.8cm}L@{}}
+\toprule
+\hd{名稱} & \hd{發生什麼事} & \hd{解法} \\
+\midrule
+\endhead
+穿透 & 一直查不存在的資料，每次都打到 DB & 把「查不到」也 cache 起來，TTL 設短 \\*
+擊穿 & 一個熱門的 key 過期，大量 request 同時去查 DB & singleflight：同一個 key 只讓一個 request 去查 \\*
+雪崩 & 大量的 key 同時過期，或 Redis 整個掛掉 & TTL 加上隨機值；降級與 rate limit \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\begin{tbl}[Redis 掛掉時][\chref{ch:redis-other}{22}]
+\begin{xltabular}{\linewidth}{@{}P{4.2cm}L@{}}
+\toprule
+\hd{Redis 的用途} & \hd{做法} \\
+\midrule
+\endhead
+cache & 降級，直接查 DB。要靠 connection pool 的上限與 rate limit 保護 DB \\*
+擋重放、idempotency & 拒絕 request。放行的話，讓 Redis 掛掉就能繞過檢查 \\*
+rate limit & 可以放行，看業務決定 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+% ============================================================
+\section{Webhook}
+
+\begin{tbl}[兩邊各自的責任][\chref{ch:webhook}{10}、\chref{ch:reliability}{11}]
+\begin{xltabular}{\linewidth}{@{}LL@{}}
+\toprule
+\hd{送出的一方} & \hd{接收的一方} \\
+\midrule
+\endhead
+丟到背景去送，不在 API 裡直接送 & 先驗簽，用原始的 body 驗 \\*
+每一次嘗試都設 timeout & 用 event id 去重 \\
+失敗就 retry，間隔越拉越長，有上限 & 收到就盡快回 2xx，花時間的處理丟到背景 \\
+每個 request 都簽名，涵蓋 timestamp 與 body & 重複的 event 也回 2xx，對方才會停止 retry \\*
+event 和業務資料寫在同一個 transaction（outbox） & 不依賴 event 到達的順序 \\
+\bottomrule
+\end{xltabular}
+\tblnote{Webhook 只能做到 at least once。對方收到了但回得太慢，送出的一方分不出來，只能重送。}
+\end{tbl}
+
+% ============================================================
+\clearpage
+\section{實測數字}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.8cm}P{5.3cm}LP{0.7cm}@{}}
+\toprule
+\hd{主題} & \hd{做了什麼} & \hd{結果} & \hd{章} \\
+\midrule
+\endhead
+thread 數量 & 開 10 萬個 goroutine，P 是 20 & 22 個 thread & \chnum{ch:gmp}{1} \\*
+time slice & 純運算的 G 被搶佔之前跑多久 & 約 16 到 20 ms & \chnum{ch:gmp}{1} \\
+scheduling latency & P 全被純運算占滿時，被喚醒的 G 多等多久 & 平均 19.3 ms。有空的 P 時約 40 µs & \chnum{ch:gmp}{1} \\
+等待與 thread & 200 個 G 同時等待，thread 數的變化 & channel 7 → 7，網路 7 → 8，syscall 7 → 205 & \chnum{ch:blocking}{2} \\
+HTTP 加 MySQL & 200 個並行的 request & 超過 400 個 goroutine，約 20 個 thread & \chnum{ch:mysql-pool}{18} \\
+pool 太小 & pool 是 5，200 個並行，query 各 0.1 秒 & 排隊 595 次，等待合計 32 分鐘 & \chnum{ch:mysql-pool}{18} \\
+pool 太大 & pool 是 300 & 超過 MySQL 預設的 151，Error 1040 & \chnum{ch:mysql-pool}{18} \\
+query timeout & timeout 1 秒，query 要 3 秒 & 帶 ctx：1 秒結束。不帶：拖到 12 秒 & \chnum{ch:mysql-pool}{18} \\
+超賣 & 庫存 100，300 個 request 搶購 & 先讀後寫：賣出 149 件。條件式 UPDATE：100 件 & \chnum{ch:mysql-write}{19} \\
+cache & 同一筆資料查 DB 與查 Redis & 51.5 ms 對 0.2 ms & \chnum{ch:redis-cache}{21} \\
+cache 擊穿 & 200 個 request 同時查一個過期的 key & 不處理：DB 被查 200 次。singleflight：1 次 & \chnum{ch:redis-cache}{21} \\
+擋重放 & 同一個簽好的 request 送 3 次 & 200、401、401 & \chnum{ch:sign}{7} \\
+idempotency & 20 個 request 同時用同一個 key & 1 個 200，19 個 409，只建立 1 筆訂單 & \chnum{ch:idem}{8} \\
+rate limit & 上限每 10 秒 30 次，連送 50 次 & 30 個 200，20 個 429 & \chnum{ch:idem}{8} \\*
+Webhook & 對方回應很慢時，背景投遞與同步投遞 & API 回應 0.6 ms 對 3.29 秒 & \chnum{ch:webhook}{10} \\
+\bottomrule
+\end{xltabular}
+\end{tbl}

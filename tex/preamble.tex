@@ -1,0 +1,410 @@
+% preamble.tex -- 套件、字型、版面、自訂指令
+%
+% 編譯器：XeLaTeX
+% 字型：Noto Serif CJK TC、Noto Sans CJK TC、Noto Sans Mono CJK TC
+%
+% 這份設定不依賴 xeCJK / ctex，只用 fontspec 與 XeTeX 內建的中文斷行。
+% 因此寫內文時要遵守兩條規則：
+%   1. 一個中文段落寫在同一行。段落中間換行會被當成一個空白。
+%   2. 中文與英文、數字之間的空白要自己打。
+
+% ---------- 版面 ----------
+\usepackage[a4paper,top=2.5cm,bottom=2.6cm,left=2.5cm,right=2.5cm,headheight=15pt,headsep=0.8cm]{geometry}
+\usepackage[skip=0.5\baselineskip plus 1pt,indent=0pt]{parskip}
+\linespread{1.28}
+\raggedbottom
+\emergencystretch=2em
+\hyphenpenalty=10000     % 不把英文單字拆成兩行；中文字之間本來就能換行
+\tolerance=2000
+\widowpenalty=10000
+\clubpenalty=10000
+
+% ---------- 字型 ----------
+\usepackage{etoolbox}
+\usepackage{fontspec}
+% 內文字型：serif = 宋體，sans = 黑體。可以在編譯時從命令列覆寫 \bodyfamily。
+\providecommand{\bodyfamily}{serif}
+\newcommand{\CJKserifname}{Noto Serif CJK TC}
+\newcommand{\CJKsansname}{Noto Sans CJK TC}
+\newcommand{\CJKmononame}{Noto Sans Mono CJK TC}
+% BoldFont 要明確指定。讓 fontspec 自己找的話，黑體會挑到最粗的 Black。
+\ifdefstring{\bodyfamily}{sans}
+  {\setmainfont{\CJKsansname}[BoldFont={* Bold},ItalicFont=*,BoldItalicFont={* Bold}]}
+  {\setmainfont{\CJKserifname}[BoldFont={* Bold},ItalicFont=*,BoldItalicFont={* Bold}]}
+\setsansfont{\CJKsansname}[BoldFont={* Bold},ItalicFont=*,BoldItalicFont={* Bold}]
+\setmonofont{\CJKmononame}[Scale=0.92,BoldFont={* Bold},ItalicFont=*,BoldItalicFont={* Bold}]
+
+% 中文斷行：讓中文字之間可以換行，並遵守標點不出現在行首的規則
+\XeTeXlinebreaklocale "zh"
+\XeTeXlinebreakskip = 0pt plus 1pt minus 0.1pt
+
+% 標點擠壓：全形括號只有半邊有墨，連續出現兩個標點時中間會空一大塊。
+% 這裡在特定的組合之間收回半個字寬（xeCJK 會自動做這件事，這裡手動做最常見的幾種）。
+%   open  = 開括號   close = 關括號   mid = 置中的標點（繁體字型的逗號、句號等在字框正中間）
+\newXeTeXintercharclass\cjkopen
+\newXeTeXintercharclass\cjkclose
+\newXeTeXintercharclass\cjkmid
+\newcommand{\setcjkclass}[2]{\def\do##1{\XeTeXcharclass`##1=#1\relax}\docsvlist{#2}}
+\setcjkclass{\cjkopen}{（,「,『,《,〈,【,〔}
+\setcjkclass{\cjkclose}{）,」,』,》,〉,】,〕}
+\setcjkclass{\cjkmid}{，,。,、,；,：,！,？}
+\newcommand{\cjkpunctkern}{\kern-0.5em}
+\XeTeXinterchartoks\cjkclose\cjkmid   = {\cjkpunctkern}
+\XeTeXinterchartoks\cjkclose\cjkopen  = {\cjkpunctkern}
+\XeTeXinterchartoks\cjkclose\cjkclose = {\cjkpunctkern}
+\XeTeXinterchartoks\cjkmid\cjkopen    = {\cjkpunctkern}
+\XeTeXinterchartoks\cjkopen\cjkopen   = {\cjkpunctkern}
+% 標點後面緊接著指令（例如「、\code{...}」）時，XeTeX 不會自己提供換行的機會，這裡補上。
+% 4095 是 XeTeX 用來表示「旁邊不是字元」的類別。
+\XeTeXinterchartoks\cjkmid 4095   = {\allowbreak}
+\XeTeXinterchartoks\cjkclose 4095 = {\allowbreak}
+\XeTeXinterchartokenstate=1
+
+% 複製文字：把原始的文字一起寫進 PDF，從 PDF 複製出來的內容才會和原稿一致。
+% （Noto CJK 的 - 和 | 與別的字元共用字形，不處理的話複製出來會變成別的字元。
+%   另外還有 tools/fix_pdf_text.py 會在編譯後修正字型的對照表，兩者並用。）
+\XeTeXgenerateactualtext=1
+
+% ---------- 顏色 ----------
+\usepackage{xcolor}
+\definecolor{accent}{HTML}{1F4E79}
+\definecolor{accentlight}{HTML}{EDF3F9}
+\definecolor{rulegray}{HTML}{C5CED8}
+\definecolor{muted}{HTML}{5B6673}
+\definecolor{codebg}{HTML}{F5F6F8}
+\definecolor{warn}{HTML}{A85A00}
+\definecolor{codecomment}{HTML}{667766}
+\definecolor{coverpale}{HTML}{C9D8E8}   % 封面深色塊上的次要文字
+\definecolor{covertext}{HTML}{16202B}   % 封面的主要文字
+
+% ---------- 一般套件 ----------
+\usepackage{graphicx}
+\usepackage{array,booktabs,tabularx,longtable}
+% longtable 在表格的前後各放了一個可以斷頁的位置。這裡把它們改成可以調整的值，
+% 讓 tbl 環境能把表格和前面的文字、後面的小字說明留在同一頁。要在載入 xltabular 之前改。
+\makeatletter
+\newcommand{\notesLTstartpen}{\z@}
+\newcommand{\notesLTendpen}{\z@}
+\patchcmd{\LT@start}{\endgraf\penalty\z@\vskip\LTpre\endgraf}
+         {\endgraf\penalty\notesLTstartpen\vskip\LTpre\endgraf}{}{\PackageError{notes}{cannot patch LT@start}{}}
+\patchcmd{\endlongtable}{\endgraf\penalty\z@\addvspace\LTpost}
+         {\endgraf\penalty\notesLTendpen\addvspace\LTpost}{}{\PackageError{notes}{cannot patch endlongtable}{}}
+\makeatother
+\usepackage{xltabular,multirow}
+% booktabs 的線後面有一段間距，那裡原本可以斷頁，表格下方的小字說明會因此被分到下一頁。
+\makeatletter
+\patchcmd{\@BTendrule}{\vskip\@belowrulesep}{\nobreak\vskip\@belowrulesep}{}{\PackageError{notes}{cannot patch BTendrule}{}}
+\makeatother
+\usepackage{enumitem}
+\usepackage{needspace}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,fit,decorations.pathreplacing}
+\usepackage[most]{tcolorbox}
+\usepackage{fancyvrb}
+
+% ---------- 清單 ----------
+\setlist{topsep=0.25em,itemsep=0.2em,parsep=0pt,partopsep=0pt,leftmargin=1.7em,beginpenalty=10000}
+\setlist[enumerate]{label=\arabic*.}
+\setlist[itemize,1]{label={\color{accent}\raisebox{0.1ex}{\small$\bullet$}}}
+\setlist[itemize,2]{label={\color{muted}--}}
+
+% ---------- 章節標題 ----------
+\usepackage[nobottomtitles*]{titlesec}
+\renewcommand{\bottomtitlespace}{.12\textheight}   % 頁面剩下不到這個高度時，標題移到下一頁
+\newcommand{\cnnum}[1]{\ifcase#1 零\or 一\or 二\or 三\or 四\or 五\or 六\or 七\or 八\or 九\or 十\fi}
+\renewcommand{\thepart}{第\cnnum{\value{part}}部分}
+\renewcommand{\partname}{}
+\renewcommand{\contentsname}{目錄}
+
+\titleformat{\part}[display]
+  {\sffamily\bfseries\centering}
+  {\color{accent}\LARGE\thepart}
+  {1.2em}
+  {\Huge}
+\titleformat{\chapter}[display]
+  {\sffamily\bfseries}
+  {\color{accent}\large 第 \thechapter\ 章}
+  {0.3em}
+  {\huge}
+  [\vspace{0.5em}{\color{accent}\titlerule[1.2pt]}]
+\titleformat{name=\chapter,numberless}[display]
+  {\sffamily\bfseries}
+  {}
+  {0pt}
+  {\huge}
+  [\vspace{0.5em}{\color{accent}\titlerule[1.2pt]}]
+\titlespacing*{\chapter}{0pt}{-0.5cm}{1.4em}
+\titleformat{\section}
+  {\sffamily\bfseries\Large}
+  {\color{accent}\thesection}
+  {0.7em}
+  {}
+\titlespacing*{\section}{0pt}{1.5em plus 0.3em}{0.3em}
+\titleformat{\subsection}
+  {\sffamily\bfseries\large}
+  {\color{accent}\thesubsection}
+  {0.7em}
+  {}
+\titlespacing*{\subsection}{0pt}{1.1em plus 0.2em}{0.2em}
+\setcounter{secnumdepth}{2}
+\setcounter{tocdepth}{1}
+% 目錄：加寬編號的位置，「1.10」這種四個字元的編號才不會貼到標題
+\makeatletter
+\renewcommand*\l@section{\@dottedtocline{1}{1.5em}{2.9em}}
+\renewcommand*\@pnumwidth{2.2em}   % 頁碼到三位數時需要寬一點
+\renewcommand*\@tocrmarg{3.0em}
+\makeatother
+
+% ---------- 頁首頁尾 ----------
+\usepackage{fancyhdr}
+\newcommand{\booktitle}{Go 後端筆記}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\sffamily\color{muted}\nouppercase{\leftmark}}
+\fancyhead[R]{\small\sffamily\color{muted}\booktitle}
+\fancyfoot[C]{\small\sffamily\color{muted}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{{\color{rulegray}\hrule width\headwidth height\headrulewidth}}
+\renewcommand{\chaptermark}[1]{\markboth{第 \thechapter\ 章\quad #1}{}}
+\fancypagestyle{plain}{%
+  \fancyhf{}%
+  \fancyfoot[C]{\small\sffamily\color{muted}\thepage}%
+  \renewcommand{\headrulewidth}{0pt}}
+
+% ---------- 程式碼 ----------
+% 行內程式碼：\code{runtime.GOMAXPROCS(0)}
+%   可以直接寫底線與大括號（大括號要成對）。不能寫 % 和 #。放在章節標題時要用 \texorpdfstring。
+%   長的識別字可以在 . / _ , : = - 之後換行，但只限前面是英數字或右括號的時候，
+%   所以 _Gwaiting 和 /proc 開頭的那個符號後面不會斷開。
+%   \code*{...} 只在空白的地方換行，用在從符號斷開會看不懂的短片段，例如 \code*{type biz.User struct}。
+\ExplSyntaxOn
+\tl_new:N \l__notes_code_tl
+\NewDocumentCommand{\code}{s m}
+  {
+    \tl_set:Nx \l__notes_code_tl { \tl_to_str:n {#2} }
+    \IfBooleanF {#1}
+      { \regex_replace_all:nnN { ([A-Za-z0-9\)\]\}][\.\/\_\,\:\=\-]) } { \1 \c{allowbreak} } \l__notes_code_tl }
+    % 在程式碼裡不用 XeTeX 自動找到的斷行位置，只在上面指定的位置（以及空白）換行。
+    % （不這樣做的話，它會在每個 / 後面斷開，包括 /proc 開頭的那一個。）
+    \group_begin: \XeTeXlinebreakpenalty=10000 \ttfamily \l__notes_code_tl \group_end:
+  }
+\ExplSyntaxOff
+
+% 程式碼區塊：三個環境，內容照原樣印出。
+%   codego   Go 程式碼。// 之後的註解用淡色
+%   codesh   shell 指令。# 之後的註解用淡色
+%   codeout  程式的輸出或其他純文字，不上色
+% 規則：縮排用空白，不要用 tab。不會自動換行，一行不要超過 88 個半形字元（中文字算 2 個）。
+% 註解的記號要在行首，或前面有一個空白，才會被當成註解。
+% 區塊不會跨頁，所以只放短的片段（大約 20 行以內）。
+% （不用 listings：它在 XeTeX 底下不認得中文字，行首的中文會跑到上一行的行尾。）
+%
+% 區塊前面的間距：前面是一段文字時，不讓那段文字的最後一行和區塊分在兩頁；
+% 前面是表格或另一個區塊時，照一般的間距處理。
+\newcommand{\notesbeforecode}{%
+  \par
+  \ifvmode
+    \ifdim\lastskip=0pt
+      \nobreak\vskip\glueexpr 0.9em-\parskip\relax
+    \else
+      \addvspace{\glueexpr 0.9em-\parskip\relax}%
+    \fi
+    \nointerlineskip
+  \fi
+  \lineskip 0pt\noindent}
+\newtcolorbox{codebox}{
+  enhanced,
+  colback=codebg,colframe=codebg,boxrule=0pt,arc=0pt,outer arc=0pt,
+  left=9pt,right=9pt,top=5pt,bottom=5pt,
+  before=\notesbeforecode,after skip=0.8em,
+  before upper={\setlength{\topsep}{0pt}\setlength{\partopsep}{0pt}\setlength{\parskip}{0pt}},
+}
+\ExplSyntaxOn
+\tl_new:N \l__notes_line_tl
+% #1 = 註解記號的 regex，#2 = 一行的內容
+\cs_new_protected:Npn \__notes_color_comment:nn #1#2
+  {
+    \tl_set:Nn \l__notes_line_tl {#2}
+    \regex_replace_once:nnN { (\A|\s) (#1) } { \1 \c{color}\cB\{codecomment\cE\} \2 } \l__notes_line_tl
+    \l__notes_line_tl
+  }
+\NewDocumentCommand{\notesGoLine}{m}{ \__notes_color_comment:nn { \/\/ } {#1} }
+\NewDocumentCommand{\notesShLine}{m}{ \__notes_color_comment:nn { \# } {#1} }
+\ExplSyntaxOff
+\newcommand{\codesetup}{\XeTeXinterchartokenstate=0\relax}   % 程式碼裡不做標點擠壓，字才對得齊
+\newenvironment{codego}
+  {\VerbatimEnvironment\begin{codebox}\let\FancyVerbFormatLine\notesGoLine
+   \begin{Verbatim}[fontsize=\small,baselinestretch=1.12,formatcom=\codesetup]}
+  {\end{Verbatim}\end{codebox}}
+\newenvironment{codesh}
+  {\VerbatimEnvironment\begin{codebox}\let\FancyVerbFormatLine\notesShLine
+   \begin{Verbatim}[fontsize=\small,baselinestretch=1.12,formatcom=\codesetup]}
+  {\end{Verbatim}\end{codebox}}
+\newenvironment{codeout}
+  {\VerbatimEnvironment\begin{codebox}
+   \begin{Verbatim}[fontsize=\small,baselinestretch=1.12,formatcom=\codesetup]}
+  {\end{Verbatim}\end{codebox}}
+
+% ---------- 表格 ----------
+% 欄位型別  L：靠左、可換行、自動分配寬度   P{寬度}：靠左、固定寬度
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\newcolumntype{P}[1]{>{\raggedright\arraybackslash}p{#1}}
+\setlength{\heavyrulewidth}{0.9pt}
+\setlength{\lightrulewidth}{0.45pt}
+\newcommand{\hd}[1]{{\sffamily\bfseries #1}}   % 表頭的字
+% tbl 環境：\begin{tbl}[標題][右側的參照] ... 裡面寫 xltabular ... \end{tbl}
+% 它負責標題、字級、列距、上下間距，以及要不要跨頁。表頭那一列的 \midrule 後面要加 \endhead。
+% 表格可以跨頁，跨頁時表頭會在下一頁重複。列的結尾寫成 \\* 表示它的後面不換頁；
+% tools/keep_rows.py 會自動替每張表的第一列和倒數第二列加上，讓跨頁時前後至少各有兩列。
+\newcommand{\tblheading}[2]{%
+  \addvspace{1.3em}\Needspace{6\baselineskip}%
+  \noindent{\sffamily\bfseries #1}\hfill{\small\sffamily\color{muted}#2}\par\nobreak}
+\newcommand{\tblfont}{\small\linespread{1.18}\selectfont\renewcommand{\arraystretch}{1.32}}
+\setlength{\LTpre}{0pt}
+\setlength{\LTpost}{0pt}
+% tbl 會先量表格的高度，再決定要不要讓它跨頁：
+%   這一頁放得下                     → 整張放在這一頁
+%   放不下，表格有五列以上，這一頁也還剩兩成左右 → 從這裡開始，跨到下一頁
+%   其他放不下的情況                           → 整張移到下一頁（連同前面那一行說明）
+% 做法是把內容排兩次：量高度和不跨頁時，把 xltabular 換成 tabularx。
+\ExplSyntaxOn
+\tl_new:N \l__notes_tbl_fixed_tl
+\dim_new:N \l__notes_tbl_room_dim
+\dim_new:N \l__notes_tbl_height_dim
+\box_new:N \l__notes_tbl_box
+\bool_new:N \l__notes_tbl_break_bool
+\int_new:N \l__notes_tbl_rows_int
+\NewDocumentEnvironment{tbl}{O{} O{} +b}
+  {
+    \par
+    \tl_set:Nn \l__notes_tbl_fixed_tl {#3}
+    \regex_replace_all:nnN { \cB. xltabular \cE. } { \cB\{ tabularx \cE\} } \l__notes_tbl_fixed_tl
+    \regex_replace_all:nnN { \c{endhead} } { } \l__notes_tbl_fixed_tl
+    \vbox_set:Nn \l__notes_tbl_box
+      { \hsize = \linewidth \tblfont \l__notes_tbl_fixed_tl \par }
+    \dim_set:Nn \l__notes_tbl_height_dim
+      { \box_ht:N \l__notes_tbl_box + \box_dp:N \l__notes_tbl_box + 3\baselineskip }
+    \dim_compare:nNnTF { \pagegoal } = { \maxdimen }
+      { \dim_set:Nn \l__notes_tbl_room_dim { \textheight } }
+      { \dim_set:Nn \l__notes_tbl_room_dim { \pagegoal - \pagetotal } }
+    \bool_set_false:N \l__notes_tbl_break_bool
+    \dim_compare:nNnT { \l__notes_tbl_height_dim } > { \l__notes_tbl_room_dim }
+      {
+        % 四列以下的表格不跨頁：keep_rows.py 讓它的每一列都不能斷開
+        \regex_count:nnN { \c{\\} } {#3} \l__notes_tbl_rows_int   % 列數，包含表頭
+        \bool_lazy_and:nnT
+          { \int_compare_p:nNn { \l__notes_tbl_rows_int } > { 5 } }
+          { \dim_compare_p:nNn { \l__notes_tbl_room_dim } > { \tl_if_blank:nTF {#1} { 0.18 } { 0.24 } \textheight } }
+          { \bool_set_true:N \l__notes_tbl_break_bool }
+        \dim_compare:nNnT { \l__notes_tbl_height_dim } > { 0.9\textheight }
+          { \bool_set_true:N \l__notes_tbl_break_bool }
+      }
+    \bool_if:NTF \l__notes_tbl_break_bool
+      {
+        \tl_if_blank:nTF {#1}
+          { \nobreak \addvspace{0.9em} \nobreak }
+          { \tblheading{#1}{#2} \vskip 0.3em }
+        \group_begin:
+          \tblfont
+          \def\notesLTstartpen{10000}
+          \def\notesLTendpen{10000}
+          #3 \par
+        \group_end:
+      }
+      {
+        \tl_if_blank:nTF {#1}
+          { \nobreak \addvspace{0.3em} \nobreak }
+          { \tblheading{#1}{#2} \vskip-\parskip \vskip 0.3em }
+        \group_begin:
+          \tblfont
+          \l__notes_tbl_fixed_tl \par
+        \group_end:
+      }
+    \penalty 0 \scan_stop:
+    \addvspace{0.6em}
+  }
+  { }
+\ExplSyntaxOff
+% 表格下方的小字說明。寫在 tbl 環境裡面、\end{tabularx} 之後，才不會和表格分在兩頁。
+% （\leavevmode 要在 \color 前面：垂直模式下的 \color 會留下一個可以斷頁的位置）
+\newcommand{\tblnote}[1]{\par\nobreak\vskip-\parskip\vskip 0.2em{\leavevmode\color{muted}#1\par}}
+
+% ---------- 章節模板 ----------
+% 每一章固定五個區塊：
+%   gist 環境（一句話）、\blk{原理}、\blk{實測}、\blk{常見誤解}、\blk{延伸問答}
+% \blk 的標題不進目錄，但會出現在 PDF 的書籤裡。
+\newtcolorbox{gist}{
+  enhanced,breakable,
+  colback=accentlight,colframe=accent,
+  boxrule=0pt,leftrule=3.2pt,arc=0pt,outer arc=0pt,
+  left=11pt,right=11pt,top=6pt,bottom=8pt,
+  before skip=0.4em,after skip=1.0em,
+  title={一句話},
+  fonttitle=\sffamily\bfseries\small,
+  coltitle=accent,colbacktitle=accentlight,
+  titlerule=0pt,toptitle=7pt,bottomtitle=-3pt,
+  before upper={\setlength{\parskip}{0.45\baselineskip}},
+}
+
+\newcounter{blk}
+\newcommand{\blk}[1]{%
+  \par\addvspace{2.0em}\Needspace{7\baselineskip}%
+  \stepcounter{blk}%
+  \noindent\pdfbookmark[1]{#1}{blk.\theblk}\colorbox{accent}{\rule[-0.32em]{0pt}{1.3em}\hspace{0.4em}\sffamily\bfseries\color{white}#1\hspace{0.4em}}%
+  {\color{accent}\leaders\hrule height -\dimexpr 0.32em+\fboxsep-0.9pt\relax depth \dimexpr 0.32em+\fboxsep\relax\hfill\kern0pt}%
+  \par\nobreak\vspace{0.1em}}
+
+% 常見誤解：\myth{錯的說法}{實際的情況}
+\newcommand{\myth}[2]{%
+  \par\addvspace{0.9em}\Needspace{3\baselineskip}%
+  \noindent\begin{tabularx}{\linewidth}{@{}>{\sffamily\bfseries\small}l@{\hspace{0.9em}}L@{}}
+    \textcolor{warn}{誤解} & #1 \\[0.2em]
+    \textcolor{accent}{實際} & #2
+  \end{tabularx}\par}
+
+% 延伸問答：\qa{問題}{回答}
+\newcommand{\qa}[2]{%
+  \par\addvspace{1.0em}\Needspace{3\baselineskip}%
+  \noindent{\sffamily\bfseries #1}\par\nobreak\vskip-\parskip\vskip 0.25em
+  #2\par}
+
+% 章節參照：\chref{標籤}{該章還沒寫時要顯示的章號}
+\makeatletter
+\newcommand{\chref}[2]{第 \@ifundefined{r@#1}{#2}{\ref{#1}} 章}
+\newcommand{\secref}[2]{\@ifundefined{r@#1}{#2}{\ref{#1}} 節}
+\newcommand{\chnum}[2]{\@ifundefined{r@#1}{#2}{\ref{#1}}}
+\makeatother
+
+% 圖說：不使用浮動圖，圖永遠留在原地
+\newcounter{fig}[chapter]
+\renewcommand{\thefig}{\thechapter.\arabic{fig}}
+% 圖：\begin{figbox} tikzpicture \end{figbox}，後面接 \figcaption{說明}。
+% 不用 center 環境，因為它結束的地方可以斷頁，圖和說明會被分到兩頁。
+% 圖的編號在 figbox 開頭就加一，目錄的連結才會跳到圖的上緣。
+% \figcaption[圖目錄用的短標題]{圖下面的說明}；沒有給短標題時，圖目錄用說明的全文。
+\newenvironment{figbox}
+  {\par\addvspace{0.9em}\refstepcounter{fig}\nobreak\noindent\hfil\ignorespaces}
+  {\unskip\hfil\par\nobreak}
+\NewDocumentCommand{\figcaption}{o m}{%
+  \par\nobreak\vskip-\parskip\vskip 0.3em
+  {\centering\small\sffamily\leavevmode
+   \addcontentsline{lof}{figure}{\protect\numberline{\thefig}\IfNoValueTF{#1}{#2}{#1}}%
+   \color{muted}圖 \thefig\quad #2\par}\vspace{0.4em}}
+\renewcommand{\listfigurename}{圖目錄}
+\makeatletter
+\renewcommand*\l@figure{\@dottedtocline{1}{0em}{2.9em}}
+\makeatother
+
+% ---------- 超連結與 PDF 資訊（要放在最後）----------
+\usepackage[colorlinks=true,linkcolor=accent,urlcolor=accent,
+  bookmarksnumbered=true,bookmarksopen=true,bookmarksopenlevel=0,
+  pdftitle={Go 後端筆記},pdfauthor={Yooouuuuuuu},pdfsubject={Go runtime、API 設計、Kratos、MySQL、Redis},
+  pdfcreator={XeLaTeX}]{hyperref}
+
+% ---------- 作者與專案的位置（改這裡，封面和內文都會跟著變）----------
+\newcommand{\notesauthor}{Yooouuuuuuu}
+\newcommand{\repoowner}{Yooouuuuuuu}
+\newcommand{\reponame}{go-backend-notes}
+\newcommand{\repopath}{github.com/\repoowner/\reponame}
+\newcommand{\repourl}{\href{https://\repopath}{\code{github.com/Yooouuuuuuu/go-backend-notes}}}
+\usepackage{bookmark}

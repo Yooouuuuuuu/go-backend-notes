@@ -1,0 +1,327 @@
+\chapter{Kratos：實作 Webhook}
+\label{ch:kratos-webhook}
+
+\begin{gist}
+送出 Webhook 的一方，程式分成兩半。處理 request 的那一半只記下「有一個事件要送」，然後立刻回應。另一半是背景的 worker，負責真的送出去：每一次嘗試有自己的 timeout，失敗就隔一段時間再試，試到上限為止。worker 不能用 request 的 ctx，它要有自己的。
+
+接收的一方是一個普通的 HTTP API，但有一點特別：它要用 body 原始的 bytes 驗簽，所以不能交給從 proto 產生的 handler 去 decode，要自己註冊 route。
+
+這一章講 Go 和 Kratos 裡的寫法。設計上的理由在\chref{ch:webhook}{10}和\chref{ch:reliability}{11}。
+\end{gist}
+
+% ============================================================
+\blk{原理}
+
+\section{送出方的結構}
+
+\begin{figbox}
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  >={Stealth[length=2.2mm,width=1.7mm]},
+  bx/.style={draw=accent,line width=0.6pt,rounded corners=2.5pt,fill=accentlight,minimum width=2.6cm,minimum height=1.05cm,align=center,inner sep=2pt},
+  q/.style={draw=muted,line width=0.6pt,rounded corners=2.5pt,fill=white,minimum width=2.2cm,minimum height=1.05cm,align=center,inner sep=2pt},
+  lab/.style={font=\sffamily\scriptsize,text=muted,inner sep=2pt,align=center},
+]
+\node[bx,minimum width=3.1cm] (H) at (0,0) {\textbf{handler}\\{\scriptsize 處理付款，立刻回應}};
+\node[q]  (Q) at (4.0,0)  {\textbf{queue}\\{\scriptsize 待送的事件}};
+\node[bx] (W) at (7.7,0)  {\textbf{worker}\\{\scriptsize 送、等、重試}};
+\node[q]  (X) at (12.0,0) {\textbf{接收方}\\{\scriptsize 對方的 server}};
+\draw[->,accent,line width=0.9pt] (H.east) -- (Q.west);
+\draw[->,accent,line width=0.9pt] (Q.east) -- (W.west);
+\draw[->,accent,line width=0.9pt] (W.east) -- (X.west);
+\node[lab,anchor=south] at (9.95,0.03) {HTTP POST};
+\node[lab,anchor=north] at (0,-0.6) {用 request 的 ctx};
+\node[lab,anchor=north] at (7.7,-0.6) {用自己的 ctx\\每次嘗試再加 timeout};
+\end{tikzpicture}
+\end{figbox}
+\figcaption[Webhook 送出方的結構]{handler 和 worker 是兩個各自獨立的流程，中間只隔著一個 queue。}
+
+實驗裡的 queue 是記憶體裡的一個 channel。正式的做法是 DB 裡的 outbox（\chref{ch:reliability}{11}），worker 讀的是那張 table。不論是哪一種，結構都是這四格。
+
+放到 Kratos 的分層裡：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.2cm}L@{}}
+\toprule
+\hd{工作} & \hd{放在哪一層} \\
+\midrule
+\endhead
+決定「這個業務動作要發出什麼事件」 & biz。事件是業務的概念 \\*
+把事件和業務的資料寫進同一個 transaction & biz 透過 interface 控制範圍，data 實作（\chref{ch:kratos-layout}{12}） \\*
+讀出待送的事件、送出去、記錄結果 & 背景的 worker。送的動作是「對外的呼叫」，HTTP client 包在 data 層 \\*
+worker 的啟動和停止 & 交給 \code{kratos.App} 管理，見本章後面 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{一次嘗試的寫法}
+
+\begin{codego}
+func post(ctx context.Context, ev Event, body []byte) error {
+    ctx, cancel := context.WithTimeout(ctx, 2*time.Second) // 這一次嘗試的 timeout
+    defer cancel()
+    ts := strconv.FormatInt(time.Now().Unix(), 10)
+    req, _ := http.NewRequestWithContext(ctx, "POST", target, bytes.NewReader(body))
+    req.Header.Set("Content-Type", "application/json")
+    req.Header.Set("X-Webhook-Id", ev.ID)
+    req.Header.Set("X-Webhook-Timestamp", ts)
+    req.Header.Set("X-Webhook-Signature", signWebhook(secret, ts, body))
+    resp, err := http.DefaultClient.Do(req)
+    if err != nil {
+        return err // 連不上，或是 timeout
+    }
+    defer resp.Body.Close()
+    io.Copy(io.Discard, resp.Body) // 把 body 讀完，連線才能重複使用
+    if resp.StatusCode < 200 || resp.StatusCode > 299 {
+        return fmt.Errorf("status %d", resp.StatusCode)
+    }
+    return nil
+}
+\end{codego}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{5.4cm}L@{}}
+\toprule
+\hd{做法} & \hd{原因} \\
+\midrule
+\endhead
+每一次嘗試衍生一個帶 timeout 的 ctx & 對方不回應時，這一次會在 2 秒結束，goroutine 和連線不會被一直占著 \\*
+用 \code{http.NewRequestWithContext} & HTTP client 要拿到 ctx 才會遵守 deadline（\chref{ch:context}{3}） \\
+timestamp 每一次嘗試都重新產生 & 重試可能是很久之後。用舊的 timestamp，對方會因為太舊而拒絕 \\
+event ID 每一次嘗試都相同 & 對方靠它去重 \\
+把 response 的 body 讀完再關掉 & 沒有讀完就關掉，這條連線不能重複使用，下一次要重新建立 \\*
+2xx 以外都當成失敗 & 包括 3xx。不跟著 redirect 走 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\code{http.DefaultClient} 本身沒有設定 timeout，這裡完全靠 ctx。正式的程式會建立自己的 client：設定整體的 timeout 當成保險、限制對每個 host 的連線數、關掉自動跟隨 redirect。
+
+\section{retry 的迴圈}
+
+\begin{codego}
+func deliver(ctx context.Context, ev Event) {
+    body, _ := json.Marshal(ev) // 只編碼一次，每次送出的 bytes 完全相同
+    backoff := time.Second
+    for attempt := 1; attempt <= maxAttempts; attempt++ {
+        err := post(ctx, ev, body)
+        if err == nil {
+            return // 成功
+        }
+        if ctx.Err() != nil {
+            break // 自己的 ctx 已經結束，再試也沒有用
+        }
+        if attempt < maxAttempts {
+            time.Sleep(backoff)
+            backoff *= 2
+        }
+    }
+    // 到這裡表示放棄：記錄下來
+}
+\end{codego}
+
+body 只編碼一次。簽名是對 bytes 算的，每次重新編碼的話，內容雖然一樣，bytes 不保證相同。
+
+這個迴圈用 \code{time.Sleep} 等待，等的時候占著一個 worker。實驗這樣寫是為了簡單。正式的做法是把「下一次什麼時候再試」寫回 outbox，worker 馬上去處理別的事件，時間到了再被掃出來。
+
+\section{worker 用什麼 ctx}
+
+handler 和 worker 之間不能共用 ctx。handler 一 return，request 的 ctx 就被取消。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{5.0cm}LL@{}}
+\toprule
+\hd{寫法} & \hd{結果} & \hd{評價} \\
+\midrule
+\endhead
+在 handler 裡直接呼叫 \code{deliver(ctx, ev)} & API 要等到送完才回應 & 錯。對方慢，自己就慢 \\*
+\code*{go deliver(ctx, ev)}，用 request 的 ctx & handler return 之後 ctx 被取消，送不出去 & 錯。而且 API 看起來正常 \\*
+放進 queue，worker 用 \code{context.Background()} & API 立刻回應，worker 照自己的步調送 & 對 \\*
+worker 用 \code{context.WithoutCancel(ctx)} & 同上，另外保留了 trace ID & 對。需要追蹤時用這個 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+用 queue 的時候，ctx 沒辦法跟著事件走，因為事件會被存起來、之後才處理。需要 trace ID 的話，把它當成事件的一個欄位存下來，worker 拿到之後再放進自己的 ctx。
+
+worker 的 ctx 也不應該永遠不會結束。程式要關閉時，應該取消它，讓進行中的嘗試有機會收尾。這由下一節的生命週期處理。
+
+\section{worker 的生命週期}
+
+worker 是一個一直在跑的 goroutine。把它寫成 \code*{go worker()} 放在 \code{main} 裡可以動，但程式關閉時沒有人通知它，進行中的事件會被直接切斷。
+
+Kratos 的 \code{kratos.App} 管理的是 server。任何型別只要有這兩個 method，就可以當成 server 交給它：
+
+\begin{codego}
+type Server interface {
+    Start(context.Context) error
+    Stop(context.Context) error
+}
+\end{codego}
+
+所以可以把 worker 包成一個 server：
+
+\begin{codego}
+type Dispatcher struct {
+    cancel context.CancelFunc
+    done   chan struct{}
+}
+func (d *Dispatcher) Start(ctx context.Context) error {
+    ctx, d.cancel = context.WithCancel(context.Background())
+    d.done = make(chan struct{})
+    go func() {
+        defer close(d.done)
+        d.loop(ctx) // 一直讀事件、送出去，直到 ctx 結束
+    }()
+    return nil
+}
+func (d *Dispatcher) Stop(ctx context.Context) error {
+    d.cancel() // 通知 loop 停下來
+    select {
+    case <-d.done: // 等它收尾
+    case <-ctx.Done(): // 等太久就不等了
+    }
+    return nil
+}
+\end{codego}
+
+再和 HTTP server 一起交給 App：\code{kratos.Server(httpSrv, dispatcher)}。App 啟動時呼叫每個 server 的 \code{Start}，收到結束的 signal 時呼叫每個的 \code{Stop}。worker 因此和 HTTP server 一起啟動、一起停止。
+
+\section{同時送的數量}
+
+worker 的數量就是同時送出的上限。這是\chref{ch:blocking}{2}的 worker pool：固定數量的 goroutine 從 queue 拿工作。
+
+所有的接收方共用同一組 worker 的話，一個很慢的接收方會占住 worker，其他人的通知就排在後面。量大之後要按接收方分開：每個接收方有自己的上限，慢的那個只會拖慢自己。
+
+\section{接收方：用原始的 body 驗簽}
+
+接收 Webhook 的 API 要先驗簽，驗簽要用 body 原始的 bytes。從 proto 產生的 handler 會先把 body decode 成物件，到了 service 已經拿不到原始的內容。所以這種 API 不從 proto 產生，直接註冊 route：
+
+\begin{codego}
+r := srv.Route("/")
+r.POST("/hooks/orders", func(ctx khttp.Context) error {
+    req := ctx.Request()
+    body, err := io.ReadAll(http.MaxBytesReader(ctx.Response(), req.Body, 1<<20))
+    if err != nil {
+        return kerrors.BadRequest("BODY_TOO_LARGE", "request body too large")
+    }
+    ts := req.Header.Get("X-Webhook-Timestamp")
+    sig := req.Header.Get("X-Webhook-Signature")
+    if !sameSignature(signWebhook(secret, ts, body), sig) {
+        return kerrors.Unauthorized("INVALID_SIGNATURE", "bad signature")
+    }
+    // 驗簽通過之後，才把 body 解成事件，交給 biz
+    ...
+    return ctx.Result(200, map[string]bool{"received": true})
+})
+\end{codego}
+
+另一種做法是寫成只套用在這個 path 的 Filter，和\chref{ch:kratos-security}{16}驗 API 簽名的方式相同。
+
+\section{接收方：去重與回應}
+
+驗簽通過之後，接著去重：
+
+\begin{codego}
+first, err := rdb.SetNX(ctx, "hook:"+eventID, "1", 24*time.Hour).Result()
+if err != nil {
+    return kerrors.ServiceUnavailable("DEDUP_UNAVAILABLE", "retry later")
+}
+if !first { // 重複的：回 200
+    return ctx.Result(200, map[string]bool{"received": true, "duplicate": true})
+}
+// 第一次看到：處理
+\end{codego}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.8cm}L@{}}
+\toprule
+\hd{情況} & \hd{回什麼} \\
+\midrule
+\endhead
+簽名不對，或 timestamp 太舊 & 401。對方不應該重試 \\*
+重複的事件 & 200。回錯誤的話，對方會繼續重試 \\
+不認得的 event 類型 & 200，然後忽略 \\
+Redis 出問題，沒辦法去重 & 503。讓對方晚一點再送，而不是冒著重複處理的風險 \\*
+處理失敗 & 5xx。對方會重試；所以這時要把去重的紀錄刪掉，否則重試會被當成重複而略過 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+去重的紀錄保存的時間，要比對方會重試的總時間長。
+
+處理如果要花時間，就不要在這個 request 裡做完。收下、記錄、回 200，再交給背景處理。這時接收方自己也成了「先回應、之後處理」的結構，同樣需要可靠的 queue 或 outbox。
+
+% ============================================================
+\blk{實測}
+
+程式是 \code{open/04-sender} 和 \code{open/04-receiver}，版本是 Kratos v2.9.2。六種情況的完整結果在\chref{ch:webhook}{10}，這裡列出和寫法有關的部分。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{5.2cm}L@{}}
+\toprule
+\hd{寫法} & \hd{結果} \\
+\midrule
+\endhead
+放進 queue，worker 用 \code{context.Background()} & API 在 0.6 ms 左右回應，不論對方是失敗、很慢，還是連不上 \\*
+在 handler 裡直接送 & 對方很慢時，API 花了 3.29 秒 \\
+背景的 goroutine 用 request 的 ctx & API 在 0.56 ms 回應；送出時得到 \code*{context canceled}，接收方什麼都沒收到 \\
+每一次嘗試 2 秒的 timeout & 對方 5 秒後才回應時，這一次在 2 秒得到 \code*{context deadline exceeded} \\*
+失敗之後等 1、2、4 秒 & 對方沒有啟動時，總共試了 4 次，然後放棄 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{goroutine 的數量。}送出方閒置時是 8 個；有事件正在送的時候是 10 或 12 個；結束之後回到 8 個。每一個進行中的 HTTP 呼叫多出 2 個 goroutine。等待重試的那幾秒沒有增加，因為那是 worker 自己在 sleep。
+
+\textbf{沒有 goroutine 被卡住。}每一次嘗試都有 timeout，所以對方不回應時，數字也會回到原本的值。
+
+\textbf{重複的事件回 200，送出方才停下來。}接收方第二次收到同一個 event ID 時，判斷是重複的，回 200；送出方把這一次當成成功，不再重試。
+
+% ============================================================
+\blk{常見誤解}
+
+\myth{用 \code{go} 把送出的工作丟到背景，就不會拖慢 API 了。}
+     {還要換掉 ctx。直接用 request 的 ctx，handler return 之後就被取消，事件送不出去。}
+
+\myth{背景的工作用 \code{context.Background()}，就不需要 timeout。}
+     {\code{Background} 永遠不會結束。對方不回應時，這個 goroutine 會一直等。每一次嘗試都要自己加上 timeout。}
+
+\myth{重試的時候，把上一次的 request 原樣再送一次。}
+     {event ID 和 body 要相同，timestamp 和簽名要重新產生。用舊的 timestamp，對方會因為太舊而拒絕。}
+
+\myth{每次重試都重新把事件編成 JSON 沒有關係。}
+     {簽名是對 bytes 算的。只編碼一次，才能保證每次送出的內容完全相同。}
+
+\myth{接收 Webhook 的 API 可以和其他 API 一樣從 proto 產生。}
+     {產生的 handler 會先 decode，之後拿不到原始的 body，沒辦法驗簽。要自己註冊 route，或是用 Filter。}
+
+\myth{HTTP 的 response 只看 status code，body 不用管。}
+     {body 沒有讀完就關掉，這條連線不能重複使用。量大的時候會一直重新建立連線。}
+
+\myth{worker 寫成 \code*{go worker()} 放在 \code{main} 裡就好。}
+     {程式關閉時沒有人通知它，進行中的事件會被切斷。交給 \code{kratos.App} 管理，才會跟著一起收尾。}
+
+\myth{在迴圈裡用 \code{time.Sleep} 等待重試，是正式的做法。}
+     {等的時候占著一個 worker，程式重啟時等待中的重試也會消失。正式的做法是把下一次的時間存起來。}
+
+% ============================================================
+\blk{延伸問答}
+
+\qa{背景的工作需要 trace ID，但不能用 request 的 ctx，怎麼辦？}
+   {兩種情況。馬上在同一個程式裡處理的，用 \code{context.WithoutCancel(ctx)}，它保留 ctx 裡的資料，但不會跟著取消。要先存起來、之後才處理的，把 trace ID 當成事件的欄位一起存，worker 拿到之後放進新的 ctx。}
+
+\qa{對外的 HTTP client 要注意什麼？}
+   {四件事。要有 timeout，預設的 client 沒有。重複使用同一個 client，不要每次建立新的，連線才能共用。限制對同一個 host 的連線數，避免一個慢的接收方占掉所有的連線。不要自動跟隨 redirect，並且檢查目標不是內部的位址。}
+
+\qa{程式關閉時，還在重試的事件怎麼辦？}
+   {用記憶體的 queue，它們就不見了。用 outbox，它們還在 DB 裡，狀態是待送，下一次啟動會繼續。這是需要 outbox 的主要理由之一。關閉的過程本身，則是讓進行中的那一次嘗試有幾秒鐘可以結束，不要開始新的。}
+
+\qa{worker 要開幾個？}
+   {看對外的呼叫要花多久，以及每秒有多少事件。它是等網路的工作，不占 CPU，可以比 \code{GOMAXPROCS} 多很多，常見的是幾十到幾百。上限通常來自對方：同時對同一個接收方送太多，等於在攻擊它。}
+
+\qa{接收方的處理很慢，要怎麼不讓送出方 timeout？}
+   {不要在收到的那個 request 裡處理。驗簽、去重、把事件存下來，立刻回 200；真正的處理交給背景。這和送出方「handler 只記錄、worker 才執行」是同一個結構。}
+
+\qa{接收方處理失敗時，去重的紀錄要怎麼辦？}
+   {要刪掉，或是一開始就不要在處理之前寫入。否則對方重試時會被當成重複而略過，等於這個事件沒有被處理。最可靠的做法是把「記錄這個 event ID」和「處理的結果」放進同一個 DB transaction（\chref{ch:reliability}{11}）。}

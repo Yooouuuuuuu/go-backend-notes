@@ -1,0 +1,501 @@
+\chapter{context}
+\label{ch:context}
+
+\begin{gist}
+context 是一個跟著 function call 一層一層往下傳的參數，習慣上叫 \code{ctx}。它帶著三樣東西：這件工作最晚做到什麼時候（deadline）、一個「不用再做了」的通知，以及少量跟著這個 request 走的資料，例如 trace ID。
+
+它只負責通知。deadline 到了或被取消的時候，\code{ctx.Done()} 這個 channel 會被關閉，正在等待的程式碼要自己去看它，然後結束。沒有人看，就什麼事都不會發生，工作照樣做完。所以要讓 timeout 有效，\code{ctx} 必須一路傳到真正在等待的那一行，中間不能斷。
+\end{gist}
+
+% ============================================================
+\blk{原理}
+
+\section{要解決的問題}
+
+一個 request 進來之後，會變成一連串的 function call，有時還會開出好幾個 goroutine，各自去查 DB、呼叫別的 service。如果呼叫的人已經不等了，可能是 client 斷線，也可能是等太久放棄，底下這些工作再做下去都是浪費，而且會繼續占著 DB 的連線和 goroutine。
+
+Go 沒有辦法從外面結束一個 goroutine。\chref{ch:gmp}{1}的搶佔只是讓它暫時離開 P，不是結束它。要它停，只能通知它，由它自己 return。context 就是這個通知的標準做法：標準函式庫、DB 的 driver、HTTP 和 gRPC 的 client 都認得它，所以只要一路傳下去，整串工作可以一起停。
+
+它同時處理三件事：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.4cm}LP{5.2cm}@{}}
+\toprule
+\hd{用途} & \hd{內容} & \hd{例子} \\
+\midrule
+\endhead
+deadline & 一個時間點，過了就不用再做 & 整個 request 最多 1 秒 \\*
+取消 & 不看時間，主動通知「不用做了」 & client 斷線；兩個查詢其中一個失敗，另一個也停下來 \\*
+request 範圍的資料 & 跟著這一次 request、每一層都可能用到的少量資料 & trace ID、已經驗證過的使用者身分 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{interface 只有四個 method}
+
+\begin{codego}
+type Context interface {
+    Deadline() (deadline time.Time, ok bool) // 什麼時候到期
+    Done() <-chan struct{}                   // 結束的時候會被關閉的 channel
+    Err() error                              // 為什麼結束
+    Value(key any) any                       // 取出跟著 request 走的資料
+}
+\end{codego}
+
+前三個處理 deadline 和取消，最後一個處理資料。\code{Deadline()} 的第二個回傳值是 \code{false} 時，表示這個 ctx 沒有 deadline。
+
+這個 interface 定義在標準函式庫的 \code{context} package，整個 Go 的生態共用同一份，不需要、也不應該自己再定義一個。
+
+\code{Done()} 回傳的 channel 平常讀不到東西，ctx 結束時會被關閉。一個被關閉的 channel，可以被任意多個 goroutine 同時讀到，所以一次取消可以通知所有在等的人。
+
+\code{Err()} 說的是這個 ctx 的狀態，只有三種值：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{5.4cm}L@{}}
+\toprule
+\hd{\code{Err()} 的回傳值} & \hd{意思} \\
+\midrule
+\endhead
+\code{nil} & 還沒結束 \\*
+\code{context.DeadlineExceeded} & deadline 到了 \\*
+\code{context.Canceled} & 有人呼叫了 cancel。client 斷線也是這一種 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{建立與衍生}
+
+ctx 不能修改，只能從一個已有的 ctx 衍生出新的。最上面的根用 \code{context.Background()} 取得，其他的都用 \code{With} 開頭的 function 從 parent 衍生。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.9cm}LP{4.4cm}@{}}
+\toprule
+\hd{function} & \hd{得到什麼} & \hd{什麼時候用} \\
+\midrule
+\endhead
+\code{Background()} & 根。沒有 deadline，不會被取消，沒有資料 & \code{main}、初始化、測試、背景工作的起點 \\*
+\code{TODO()} & 和 \code{Background()} 完全一樣 & 還沒決定要傳哪個 ctx，先放著 \\
+\code{WithCancel(parent)} & 新的 ctx，加上一個 \code{cancel} function & 想主動通知底下的工作停下來 \\
+\code{WithTimeout(parent, d)} & 同上，另外在 \code{d} 之後自動取消 & 替一段工作設時間上限 \\
+\code{WithDeadline(parent, t)} & 同上，指定的是時間點 \code{t} & 已經知道最晚的時間點 \\
+\code{WithValue(parent, k, v)} & 多帶一筆資料的 ctx & 放 trace ID、使用者身分 \\
+\code{WithoutCancel(parent)} & 保留 parent 的資料，但不跟著它取消（Go 1.21 起） & request 結束之後還要繼續做的工作 \\*
+\code{AfterFunc(ctx, f)} & ctx 結束時，在另一個 goroutine 執行 \code{f}（Go 1.21 起） & 取消時要順便做清理 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+request 的 ctx 通常不用自己建立。HTTP 或 gRPC 的 server 會替每個 request 建好，handler 直接拿來用。以標準函式庫的 \code{net/http} 為例，用 \code{r.Context()} 取得；client 斷線，或是 handler return 之後，它就會被取消。它預設沒有 deadline，要自己加，或是由框架加。
+
+\section{ctx 記的是時間點，不是倒數}
+
+deadline 存的是「11:43:05.000 到期」這種絕對的時間，不是「還剩 1 秒」。上面幾層花掉多少時間，不需要有人去扣；傳到下面之後看一下時鐘，剩多少就是多少。所以一層一層往下傳，不會累積誤差。
+
+傳遞本身也幾乎沒有成本。ctx 是一個 interface 的值，傳遞時只複製兩個 pointer，不會複製裡面的內容。
+
+\code{demo/ctxpass} 示範這件事：deadline 是 1 秒，前兩層各花 300 ms，最後一層等一個要 2 秒的查詢。每一層進來時印出剩下的時間。下面是它的輸出。
+
+\begin{codeout}
+service 剩餘 1s
+biz     剩餘 700ms
+data    剩餘 400ms
+結果: context deadline exceeded  總耗時 1s
+傳遞 ctx 一次約 1ns
+\end{codeout}
+
+剩下的時間自己在減少，沒有人去扣。最後那個查詢本來要 2 秒，但整個 request 在 1 秒整結束，不是 300 加 300 加 2000 ms。
+
+\section{誰建立、誰傳、誰檢查}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{1.4cm}P{5.4cm}L@{}}
+\toprule
+\hd{角色} & \hd{是誰} & \hd{做什麼} \\
+\midrule
+\endhead
+建立 & request 的入口：HTTP 或 gRPC 的 server、框架 & 替每個 request 建一個 ctx，需要的話加上 deadline \\*
+傳遞 & 中間的每一層 & 什麼都不做，原封不動往下交 \\*
+檢查 & 真正在等待的那一方：DB 的 driver、HTTP client、Redis client & 一邊等結果，一邊等 \code{ctx.Done()}，哪個先到就處理哪個 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+Go 的慣例是把 ctx 放在第一個參數，名字就叫 \code{ctx}。中間的每一層長得都一樣：
+
+\begin{codego}
+func (uc *UserUsecase) Get(ctx context.Context, id int64) (*User, error) {
+    return uc.repo.FindByID(ctx, id) // 原封不動往下交
+}
+
+func (r *userRepo) FindByID(ctx context.Context, id int64) (*User, error) {
+    row := r.db.QueryRowContext(ctx, "SELECT ...", id) // 交給 DB 的 driver
+    ...
+}
+\end{codego}
+
+\textbf{這條鏈只要斷一個地方就失效。}常見的斷法有兩種：
+
+\begin{codego}
+// 呼叫了不帶 ctx 的版本
+row := r.db.QueryRow("SELECT ...", id)
+
+// 半路換成一個新的 ctx
+row := r.db.QueryRowContext(context.Background(), "SELECT ...", id)
+\end{codego}
+
+這兩種寫法都能 compile，平常也看不出問題。出事是在 DB 變慢的那一天：呼叫的人 1 秒後就收到 timeout 離開了，查詢卻還在跑，占著一條連線。connection pool 很快被這些沒人要的查詢占滿，新的 request 連查詢都送不出去。
+
+常用的 package 裡，哪些呼叫會看 ctx：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.8cm}L@{}}
+\toprule
+\hd{package} & \hd{要用的寫法} \\
+\midrule
+\endhead
+\code{database/sql} & \code{QueryContext}、\code{QueryRowContext}、\code{ExecContext}、\code{BeginTx}、\code{PingContext}。名字裡沒有 Context 的版本不看 ctx \\*
+\code{net/http} 的 client & 用 \code{http.NewRequestWithContext} 建立 request，再交給 \code{client.Do} \\
+gRPC、go-redis & 每個呼叫的第一個參數就是 ctx \\
+\code{os/exec} & \code{exec.CommandContext} \\*
+\code{time.Sleep} & 不看 ctx。要能被取消，改用 \code{select} 同時等 timer 和 \code{ctx.Done()} \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{取消只是通知}
+
+deadline 到了，或是 cancel 被呼叫的時候，發生的事只有一件：\code{Done()} 的 channel 被關閉。沒有任何正在執行的程式碼會被打斷。要有人在等待的同時看著這個 channel，取消才有效果。
+
+\begin{codego}
+select {
+case res := <-resultCh: // 正常的結果
+    return res, nil
+case <-ctx.Done(): // deadline 到了，或是被取消
+    return nil, ctx.Err()
+}
+\end{codego}
+
+DB 的 driver 和 HTTP client 裡面做的就是這件事，所以大部分時候不用自己寫，把 ctx 傳進去就好。需要自己處理的有兩種情況：
+
+\begin{itemize}
+  \item \textbf{自己寫的等待。}等 channel 或 timer 的時候，用上面的 \code{select}。
+  \item \textbf{很長的純運算。}在迴圈裡每隔一段檢查一次 \code{ctx.Err()}，不是 \code{nil} 就 return。
+\end{itemize}
+
+不看 ctx 的呼叫沒辦法被取消，包括 \code{time.Sleep}、不帶 ctx 的 DB 查詢、cgo 的呼叫。它們會照常跑完；timeout 只是讓呼叫它們的那一層先離開而已。
+
+框架設定的 timeout 也是同一件事。它只是替 ctx 加上 deadline，不會把 handler 停掉。用 Kratos 實測的結果在本章的「實測」，設定的方式在\chref{ch:kratos-request}{13}。
+
+\section{衍生一個更短的 deadline}
+
+整個 request 可以等 1 秒，但其中查 cache 的那一段只想給 30 ms。做法是從收到的 ctx 衍生一個 deadline 更短的 child：
+
+\begin{codego}
+ctx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+defer cancel()
+\end{codego}
+
+\begin{tbl}[這兩行的讀法]
+\begin{xltabular}{\linewidth}{@{}P{4.2cm}L@{}}
+\toprule
+\hd{片段} & \hd{意思} \\
+\midrule
+\endhead
+括號裡的 \code{ctx} & 這個 function 從上面收到的那一個，是 parent \\*
+\code{30*time.Millisecond} & 這一段自己要求的長度。裡面會換算成「現在加 30 ms」這個時間點 \\
+回傳的兩個值 & 新的 ctx，以及取消它用的 function。第二個不是 ctx \\
+等號左邊的 \code{ctx} & 用同一個名字接住新的 ctx。這一行之後，\code{ctx} 指的是 child，後面的程式碼不會誤用到 parent \\*
+\code{defer cancel()} & function 結束時取消這個 child。查詢 5 ms 就做完的話，timer 立刻釋放，不用等到 30 ms \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\begin{tbl}[parent 與 child 之間的規則]
+\begin{xltabular}{\linewidth}{@{}P{5.2cm}L@{}}
+\toprule
+\hd{規則} & \hd{意思} \\
+\midrule
+\endhead
+取比較早的 & child 的 deadline，是 parent 的 deadline 和自己要求的時間點之中比較早的那個 \\*
+parent 結束，child 跟著結束 & 上面 timeout 或 client 斷線，底下衍生出來的全部一起結束 \\*
+child 結束，parent 不受影響 & 這 30 ms 到了只影響這一段，上面可以改走別的路 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+所以 child 只能把 deadline 縮短，不能延長。進到這一層時 parent 還剩 90 ms，child 就是 30 ms；parent 只剩 10 ms，child 也只有 10 ms。
+
+名字固定用 \code{ctx} 和 \code{cancel}，每一層都重複用這兩個名字。同一個 function 裡需要兩個 ctx 的時候，才用用途來命名：
+
+\begin{codego}
+func (r *userRepo) FindByID(ctx context.Context, id int64) (*User, error) {
+    cacheCtx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+    defer cancel()
+
+    if u, err := r.getFromCache(cacheCtx, id); err == nil {
+        return u, nil
+    }
+    return r.getFromDB(ctx, id) // 用原本的 ctx，還有完整的剩餘時間
+}
+\end{codego}
+
+兩種常見的錯誤：
+
+\begin{codego}
+// 錯：用 Background 當 parent，和上面斷開了
+ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+
+// 錯：丟掉了 cancel
+ctx, _ := context.WithTimeout(ctx, 30*time.Millisecond)
+\end{codego}
+
+第一種，上面已經 timeout 了，這一段還是會跑滿自己的 30 ms，parent 帶著的 trace ID 也不見了。第二種可以 compile，但 \code{go vet} 會警告，而且 timer 要等到期才會釋放。原則是：永遠從收到的 ctx 衍生，而且下一行就寫 \code{defer cancel()}。
+
+什麼時候需要衍生：
+
+\begin{itemize}
+  \item 留時間給備案。cache 只給 30 ms，超過就改查 DB。
+  \item 同時呼叫好幾個下游。各給一段預算，避免其中一個慢的把時間全部用完。
+  \item 某個操作本來就應該很快。例如查 Redis，超過 30 ms 表示有問題，早一點放棄。
+\end{itemize}
+
+沒有特別要求的那幾層不用衍生，直接把收到的 ctx 往下傳。
+
+\section{ctx 的結構：一串節點}
+
+ctx 不是一個裝滿欄位的大物件。每呼叫一次 \code{With} 開頭的 function，就多一個小節點，裡面只記一件新的事，並且指向它的 parent。舊的節點不會被修改。
+
+\begin{figbox}
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  >={Stealth[length=2.2mm,width=1.7mm]},
+  nd/.style={draw=accent,line width=0.6pt,rounded corners=2.5pt,fill=accentlight,minimum width=2.45cm,minimum height=1.2cm,align=center,inner sep=2pt},
+  rt/.style={nd,fill=white,draw=muted},
+  lab/.style={font=\sffamily\scriptsize,text=muted,inner sep=1.5pt,align=center},
+]
+\node[rt] (R)  at (0,0)    {\textbf{root}\\{\scriptsize Background}};
+\node[nd] (C1) at (2.9,0)  {\textbf{c1}\\{\scriptsize deadline：1 s}};
+\node[nd] (C2) at (5.8,0)  {\textbf{c2}\\{\scriptsize trace = abc123}};
+\node[nd] (C3) at (8.7,0)  {\textbf{c3}\\{\scriptsize user = 42}};
+\node[nd] (C4) at (11.6,0) {\textbf{c4}\\{\scriptsize deadline：100 ms}};
+\foreach \a/\b in {C1/R,C2/C1,C3/C2,C4/C3} { \draw[->,muted,line width=0.8pt] (\a.west) -- (\b.east); }
+% 查資料：往 parent 找
+\draw[->,accent,line width=0.8pt] ($(C4.north)+(0,0.08)$) -- ++(0,0.42) -| ($(C2.north)+(0,0.08)$);
+\node[lab,anchor=south] at (8.7,1.16) {查資料往左找：c4 要 trace，自己沒有，問 c3，再問 c2};
+% 取消：往 child 傳
+\draw[->,accent,line width=0.8pt,densely dashed] ($(C1.south)+(0,-0.08)$) -- ++(0,-0.42) -| ($(C4.south)+(0,-0.08)$);
+\node[lab,anchor=north] at (7.25,-1.18) {取消往右傳：c1 結束，從它衍生出來的 c2、c3、c4 一起結束};
+\end{tikzpicture}
+\end{figbox}
+\figcaption[ctx 的節點與 parent]{\code{demo/ctxtree} 建立的五個節點。每個節點只指向自己的 parent（灰色箭頭）。}
+
+這個結構帶來三個性質：
+
+\begin{itemize}
+  \item \textbf{查資料是往 parent 找。}\code{c4.Value(...)} 先看自己，沒有就問 parent，一路問到根。所以 child 看得到 parent 的資料，parent 看不到 child 後來加的。
+  \item \textbf{不會被修改，可以安全地交給多個 goroutine。}沒有人能改到別人手上的那個 ctx。
+  \item \textbf{取消是往 child 傳。}可以被取消的節點會記住自己衍生出哪些 child，自己結束時逐一通知它們。這就是一定要呼叫 \code{cancel} 的原因：不呼叫的話，child 會一直登記在 parent 上，timer 也還在，要等 deadline 到了或 parent 結束才會清掉。
+\end{itemize}
+
+節點實際的型別可以印出來看：根是 \code{context.backgroundCtx}，帶 deadline 的是 \code{*context.timerCtx}，帶資料的是 \code{*context.valueCtx}。
+
+\section{用 ctx 帶資料}
+
+固定的寫法是：在一個 package 裡定義一個不公開的型別當 key，只公開「放進去」和「拿出來」兩個 function。
+
+\begin{codego}
+package auth
+
+type ctxKey struct{} // 不公開，別的 package 拿不到這個 key
+
+func NewContext(ctx context.Context, userID int64) context.Context {
+    return context.WithValue(ctx, ctxKey{}, userID)
+}
+
+func FromContext(ctx context.Context) (int64, bool) {
+    id, ok := ctx.Value(ctxKey{}).(int64)
+    return id, ok
+}
+\end{codego}
+
+key 用自己 package 裡不公開的型別，就不會和別的 package 撞在一起。別人只能透過這兩個 function 存取，拿到的型別也是確定的。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}LL@{}}
+\toprule
+\hd{適合放進 ctx} & \hd{不適合放進 ctx} \\
+\midrule
+\endhead
+trace ID、request ID & 業務的參數，例如訂單編號、金額 \\*
+已經驗證過的使用者身分、tenant & error \\*
+語系、來源 IP & DB 的連線、logger 這類長期存在的物件 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+判斷的方式：這筆資料是不是只屬於這一次 request，而且中間的每一層都不需要知道它，只有最外面或最裡面會用到。業務的參數應該寫在 function 的參數裡，compiler 才檢查得到。
+
+error 不放進 ctx，因為方向相反。ctx 由上往下帶 deadline 和資料，error 用回傳值由下往上傳。下面那一層放進自己 ctx 的東西，上面那一層手上的 ctx 看不到。
+
+相關的幾筆資料，包成一個 struct 放一次，比一筆一筆放好。每放一筆就多一個節點，查的時候要多走一層。
+
+一個常見的例外是 DB 的 transaction。它確實只屬於這一次 request，所以有些專案把它放進 ctx，讓同一個 request 用到的幾個 repository 共用同一個 transaction，見\chref{ch:mysql-write}{19}。
+
+\section{ctx 與 goroutine}
+
+handler 裡用 \code{go} 開出去的工作，如果要在 response 送出之後繼續做，就不能直接用 request 的 ctx。handler 一 return，這個 ctx 就被取消，工作會馬上得到 \code{context canceled}。
+
+做法是衍生一個不跟著 request 取消的 ctx，再給它自己的 deadline：
+
+\begin{codego}
+// 保留 trace ID 等資料，但不跟著 request 取消
+bg := context.WithoutCancel(ctx)
+// 背景工作自己的 deadline
+bg, cancel := context.WithTimeout(bg, 10*time.Second)
+go func() {
+    defer cancel()
+    deliver(bg, event)
+}()
+\end{codego}
+
+背景工作一定要有自己的 deadline。沒有的話，對方一直不回應，這個 goroutine 就永遠不會結束。
+
+另一種寫法是不衍生，直接從 \code{context.Background()} 重新開始，同樣要加上 timeout。這樣做的話，原本 ctx 裡的資料（例如 trace ID）不會跟過來，需要的要自己再放進去。
+
+反過來，一個 request 裡同時做好幾件事，而且要等它們都做完才回應，就應該共用 request 的 ctx。常見的做法是 \code{golang.org/x/sync/errgroup}：
+
+\begin{codego}
+g, ctx := errgroup.WithContext(ctx)
+g.Go(func() error { return loadUser(ctx, id) })
+g.Go(func() error { return loadOrders(ctx, id) })
+if err := g.Wait(); err != nil { // 其中一個失敗，另一個的 ctx 也會被取消
+    return err
+}
+\end{codego}
+
+% ============================================================
+\blk{實測}
+
+這一章用到四個程式。\code{demo/} 底下的兩個只用標準函式庫，另外兩個是測 Kratos 和 Webhook 時看到的結果。
+
+\begin{tbl}[四個實驗]
+\begin{xltabular}{\linewidth}{@{}P{3.0cm}P{5.4cm}L@{}}
+\toprule
+\hd{程式} & \hd{做了什麼} & \hd{結果} \\
+\midrule
+\endhead
+\code{demo/ctxpass} & deadline 1 秒，三層 function 依序往下呼叫，前兩層各花 300 ms，最後一層等一個 2 秒的查詢 & 三層看到的剩餘時間是 1 s、700 ms、400 ms。整體在 1 秒結束，得到 \code{context deadline exceeded}。把 ctx 傳給一個 function 100 萬次，平均每次約 1 ns \\*
+\code{demo/ctxtree} & 依序衍生出四層 ctx，印出每一層的 deadline、資料和 \code{Err()} & 見下面的輸出 \\*
+\code{kratos/04-timeout} & server 的 timeout 設成 1 秒。兩個 handler 都要 3 秒：一個用 \code{time.Sleep}，一個用 \code{select} 同時等 \code{ctx.Done()} & 不看 ctx 的跑了 3.001 秒，回 200。看 ctx 的在 1.001 秒結束，回 500，訊息是 \code{context deadline exceeded} \\*
+\code{open/04-sender}，\code{mode=reqctx} & handler 裡開一個 goroutine 送 Webhook，直接用 request 的 ctx & API 在 0.56 ms 回應。goroutine 送出時得到 \code{context canceled}，對方什麼都沒收到 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{timeout 只是通知。}\code{kratos/04-timeout} 的兩個 handler 拿到的 ctx 都有 1 秒的 deadline，差別只在有沒有人去看。用 \code{time.Sleep} 的那個完全不受影響，跑滿 3 秒還回了 200。回 500 的那個也不是框架把它停掉的：是它自己發現 ctx 結束了，把 \code{ctx.Err()} 當成 error 回傳，框架再把這個 error 轉成 500。
+
+\textbf{handler return 之後，ctx 就不能用了。}\code{mode=reqctx} 的 API 很快就回應，但 Webhook 一次都沒有送出去。送的那個 goroutine 還來不及把 request 送出去，ctx 已經被取消。
+
+\textbf{\code{demo/ctxtree} 的輸出。}c1 的 deadline 是 1 秒，c2 加上 trace，c3 加上 user，c4 的 deadline 是 100 ms。
+
+\begin{codeout}
+== 剛建立 ==
+root     無期限      trace=<nil>  user=<nil> err=<nil>
+c1       剩 1s       trace=<nil>  user=<nil> err=<nil>
+c2       剩 1s       trace=abc123 user=<nil> err=<nil>
+c3       剩 1s       trace=abc123 user=42    err=<nil>
+c4       剩 100ms    trace=abc123 user=42    err=<nil>
+== 150ms 後：只有 c4 到期 ==
+c3       剩 850ms    trace=abc123 user=42    err=<nil>
+c4       剩 -50ms    trace=abc123 user=42    err=context deadline exceeded
+== 取消 c1 後：底下全部結束 ==
+root     無期限      trace=<nil>  user=<nil> err=<nil>
+c1       剩 850ms    trace=<nil>  user=<nil> err=context canceled
+c3       剩 850ms    trace=abc123 user=42    err=context canceled
+\end{codeout}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{6.6cm}L@{}}
+\toprule
+\hd{觀察} & \hd{結論} \\
+\midrule
+\endhead
+c2 看得到 trace，看不到 user & 資料只往 child 傳，不往 parent 傳 \\*
+加了 c3 之後，c2 的 user 仍然是空的 & 舊的節點不會被修改 \\
+150 ms 後 c4 到期，c3 沒事 & child 結束不影響 parent \\
+取消 c1 之後，c3 也結束，root 沒事 & parent 結束，底下全部結束 \\*
+c1 和 c3 的 deadline 還有 850 ms，\code{Err()} 卻已經有值 & 被取消和 deadline 到期是兩件事，要看 \code{Err()}，不能只看時間 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{另外確認的兩件事。}下面的行為是用另外寫的小程式確認的。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}P{5.6cm}L@{}}
+\toprule
+\hd{確認的事} & \hd{做法} & \hd{結果} \\
+\midrule
+\endhead
+\code{net/http} 的 request ctx & handler 裡開兩個 goroutine，各等 300 ms：一個直接用 \code{r.Context()}，一個用 \code{WithoutCancel} 衍生後再加 2 秒的 timeout & \code{r.Context()} 沒有 deadline。handler return 之後，第一個得到 \code{context canceled}；第二個照常做完，原本放進去的資料還拿得到 \\*
+丟掉 \code{cancel} & 寫成 \code{ctx, _ = context.WithTimeout(...)}，執行 \code{go vet} & 警告：\code{the cancel function returned by context.WithTimeout should be called, not discarded, to avoid a context leak} \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+% ============================================================
+\blk{常見誤解}
+
+\myth{timeout 到了，框架會把 handler 停掉。}
+     {只會關閉 \code{ctx.Done()}。沒有人看，handler 就繼續跑完。實測不看 ctx 的 handler 在 timeout 是 1 秒的 server 上跑了 3 秒，還回了 200。}
+
+\myth{ctx 往下傳，每一層都要扣掉自己花掉的時間。}
+     {ctx 記的是絕對的時間點。每一層要用的時候看一下時鐘，剩多少就是多少。}
+
+\myth{\code{WithTimeout(ctx, 5*time.Second)} 可以把上面給的 1 秒延長成 5 秒。}
+     {child 的 deadline 取比較早的那個，只能縮短。}
+
+\myth{\code{WithTimeout} 回傳的是兩個 ctx。}
+     {第二個回傳值是取消用的 function，習慣上叫 \code{cancel}。}
+
+\myth{想提早取消的時候才需要呼叫 \code{cancel}。}
+     {每一次都要呼叫，通常是下一行就寫 \code{defer cancel()}。不呼叫的話，timer 和 parent 那邊的登記要等到期才會釋放。}
+
+\myth{\code{ctx.Err()} 回傳的是下面那一層發生的 error。}
+     {它只說這個 ctx 為什麼結束，值只有 \code{nil}、\code{DeadlineExceeded}、\code{Canceled} 三種。下面發生的 error 要用回傳值傳回來。}
+
+\myth{可以把結果或 error 放進 ctx，帶回上面那一層。}
+     {資料只往 child 傳。下面放進去的東西，在一個新的節點裡，上面手上的 ctx 看不到。}
+
+\myth{handler 裡開出去的 goroutine，可以繼續用 request 的 ctx。}
+     {handler return 之後，這個 ctx 就被取消。實測用它送 Webhook，得到 \code{context canceled}，一次都沒有送出去。}
+
+\myth{deadline 還沒到，ctx 就還能用。}
+     {ctx 也可能是被取消的。\code{demo/ctxtree} 裡 c1 被取消時 deadline 還有 850 ms。要用 \code{ctx.Err()} 或 \code{ctx.Done()} 判斷。}
+
+\myth{需要 HTTP 的資訊時，就把框架自己的 Context 型別一路傳到最底下。}
+     {往下傳的一律是標準的 \code{context.Context}。把框架的型別傳進 business logic，business logic 就被綁在 HTTP 上，gRPC 和 unit test 都沒辦法呼叫它。}
+
+% ============================================================
+\blk{延伸問答}
+
+\qa{為什麼 ctx 要當成參數傳，不放進 struct 的欄位？}
+   {因為生命週期不同。ctx 屬於一次呼叫，struct 通常活得比一次呼叫久。放進欄位之後，很容易拿著上一個 request 的 ctx 去做下一個 request 的事。\code{context} package 的文件也明確要求：不要把 Context 存在 struct 裡，要當成第一個參數明確地傳。}
+
+\qa{每一層都要檢查 \code{ctx.Err()} 嗎？}
+   {不用。只有兩個地方需要：會等待的地方，以及很長的迴圈。中間只負責轉交的那幾層，把 ctx 往下傳就好。}
+
+\qa{\code{context.Canceled} 和 \code{context.DeadlineExceeded} 要分開處理嗎？}
+   {值得分開。\code{Canceled} 多半是 client 自己斷線，不是 server 的問題，通常不應該觸發 alert。\code{DeadlineExceeded} 表示某個下游太慢，需要記錄和追查。判斷時用 \code{errors.Is(err, context.Canceled)}，因為 error 經過幾層之後可能被包裝過。}
+
+\qa{一個 request 要呼叫好幾個下游，timeout 怎麼分配？}
+   {入口設一個整體的 deadline，這是使用者願意等的時間。個別的下游再用 child ctx 設更短的時間，總和不必等於整體：重點是不讓任何一個下游把時間全部用完，並且替備案留下時間。}
+
+\qa{deadline 到了之後，DB 那邊的查詢會跟著停嗎？}
+   {client 這邊會：driver 發現 ctx 結束，就放棄等待並回傳 error。DB 那邊的查詢會不會立刻停，要看 driver 和 DB 的做法，不是 context 能保證的，見\chref{ch:mysql-pool}{18}。}
+
+\qa{\code{ctx.Value} 會不會很慢？}
+   {它是沿著節點一個一個往 parent 找，花的時間和節點的數量成正比。一個 request 的 ctx 通常只有十幾個節點，不會是問題。但它不是 map，同一個值要在迴圈裡用很多次時，先取出來放在變數裡。}
+
+\qa{測試的時候 ctx 傳什麼？}
+   {傳 \code{context.Background()} 就可以。Go 1.24 起可以用 \code{t.Context()}，它會在測試結束時自動取消。要測 timeout 的行為，就用 \code{WithTimeout} 做一個很短的 ctx 傳進去。}

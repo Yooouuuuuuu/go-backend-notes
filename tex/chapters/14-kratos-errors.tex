@@ -1,0 +1,324 @@
+\chapter{Kratos：錯誤處理與預設的行為}
+\label{ch:kratos-errors}
+
+\begin{gist}
+Kratos 有一個統一的 error 型別，裡面有 status code、穩定的代碼（reason）、給人看的訊息。任何一層回傳這種 error，framework 會在最後把它轉成對應的 HTTP response。
+
+預設的行為有三個地方不符合\chref{ch:api-design}{5}的要求。回傳的如果是普通的 Go error，會變成 500，而且原始的訊息會直接回給呼叫者，DB 的位址就這樣洩漏出去。打到不存在的 path 時，回的是純文字的 404，不是統一的格式。path 存在但 method 不對時，回的也是 404，不是 405。
+
+這三個都可以改。Kratos 的 HTTP server 留了幾個可以替換的地方：ErrorEncoder、ResponseEncoder、NotFoundHandler、MethodNotAllowedHandler。
+\end{gist}
+
+% ============================================================
+\blk{原理}
+
+\section{error 的四個欄位}
+
+\begin{codego}
+type Error struct {
+    Code     int32             // 對應 HTTP 的 status code：400、401、404、500
+    Reason   string            // 穩定、給程式判斷的代碼：USER_NOT_FOUND
+    Message  string            // 給人看的說明
+    Metadata map[string]string // 附加的資料
+}
+\end{codego}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.2cm}P{5.6cm}L@{}}
+\toprule
+\hd{欄位} & \hd{給誰用} & \hd{能不能改} \\
+\midrule
+\endhead
+\code{Code} & HTTP client、API Gateway、監控 & 意思是固定的 \\*
+\code{Reason} & 呼叫者的程式，用來判斷「是哪一種錯」 & 上線之後不要改，它是合約的一部分 \\*
+\code{Message} & 開發者和 log & 可以自由調整 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+只有 status code 不夠細。同樣是 400，可能是格式不對、餘額不足、訂單已經取消。\code{Reason} 讓呼叫者分得出來，而且不用去解析 \code{Message} 的文字。這就是\chref{ch:api-design}{5}的錯誤格式。
+
+\section{建立與判斷}
+
+\begin{codego}
+import kerrors "github.com/go-kratos/kratos/v2/errors"
+
+// 建立
+err := kerrors.New(404, "USER_NOT_FOUND", "user 42 not found")
+err := kerrors.NotFound("USER_NOT_FOUND", "user 42 not found") // 同上
+err := kerrors.BadRequest("INVALID_AMOUNT", "amount must be positive")
+
+// 判斷
+if kerrors.IsNotFound(err) { ... }                  // 看 status code
+if kerrors.Reason(err) == "USER_NOT_FOUND" { ... }  // 看 reason
+
+// 取出完整的內容
+e := kerrors.FromError(err)
+\end{codego}
+
+這個 package 和標準函式庫的 \code{errors} 同名。兩個都要用的檔案裡，習慣替其中一個取別名，例如上面的 \code{kerrors}。
+
+\section{error 怎麼變成 response}
+
+service 的 method 回傳 error 之後，一路往外傳到 handler，最後交給 ErrorEncoder。預設的 ErrorEncoder 做兩件事：HTTP 的 status code 用 \code{Code}；body 是四個欄位的 JSON。
+
+\begin{codeout}
+HTTP/1.1 404 Not Found
+Content-Type: application/json
+
+{"code":404,"reason":"USER_NOT_FOUND","message":"user 42 not found","metadata":{}}
+\end{codeout}
+
+回傳的如果不是 Kratos 的 error，例如直接回傳 DB driver 給的 error，framework 會把它當成不認得的錯誤：status code 是 500，\code{reason} 是空的，\code{message} 是那個 error 原本的文字。
+
+\section{預設的行為有哪些問題}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.4cm}P{5.0cm}L@{}}
+\toprule
+\hd{情況} & \hd{預設的結果} & \hd{問題} \\
+\midrule
+\endhead
+handler 回傳普通的 Go error & 500，\code{reason} 是空的，\code{message} 是原始的訊息 & 內部的細節外洩，例如 DB 的位址 \\*
+handler 發生 panic，有掛 recovery & 500，\code{reason} 是 \code{UNKNOWN} & 沒有外洩，但格式和自己定義的不一致 \\
+ctx 的 deadline 到了，handler 回傳 \code{ctx.Err()} & 500，\code{message} 是 \code*{context deadline exceeded} & 應該是 504，而且要有 reason \\
+打到不存在的 path & 404，純文字 & 不是統一的格式，沒有 request id \\
+path 存在，method 不對 & 404，純文字 & 應該是 405。呼叫者會以為 path 寫錯了 \\*
+成功的 response & 直接是資料的 JSON & 想包一層時要自己處理 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+最後兩種錯誤的來源相同。Kratos v2 的 HTTP server 遇到比對不到的 request，會交給 Go 標準函式庫的全域預設 route（\code{http.DefaultServeMux}）處理。那裡沒有註冊任何東西，所以一律回純文字的 404。這個行為還有安全上的問題，見本章後面的說明。
+
+\section{可以替換的地方}
+
+建立 HTTP server 時可以傳入這些選項，每一個都是把預設的行為換成自己的 function。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{5.6cm}L@{}}
+\toprule
+\hd{選項} & \hd{負責什麼} \\
+\midrule
+\endhead
+\code{khttp.Filter(...)} & 最外層的處理，例如產生 request id \\*
+\code{khttp.ResponseEncoder(fn)} & 成功的結果怎麼寫成 response \\
+\code{khttp.ErrorEncoder(fn)} & error 怎麼寫成 response。所有 error 的出口 \\
+\code{khttp.NotFoundHandler(h)} & 比對不到 path 時怎麼回 \\
+\code{khttp.MethodNotAllowedHandler(h)} & path 存在但 method 不對時怎麼回 \\*
+\code{khttp.RequestDecoder(fn)} & request 怎麼解成物件 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\begin{codego}
+srv := khttp.NewServer(
+    khttp.Address(":8000"),
+    khttp.Filter(kit.RequestID),
+    khttp.ResponseEncoder(kit.EncodeResponse),
+    khttp.ErrorEncoder(kit.EncodeError),
+    khttp.NotFoundHandler(kit.NotFound),
+    khttp.MethodNotAllowedHandler(kit.MethodNotAllowed),
+)
+\end{codego}
+
+這些選項寫在建立 server 的地方，和 middleware 寫在一起。官方的範本把這一段放在 \code{internal/server/http.go}。function 本身放在哪裡沒有規定；好幾個 service 要一致時，放在共用的函式庫。它們只管 HTTP，gRPC 的狀態碼由 Kratos 自己轉換。
+
+\section{統一的 ErrorEncoder}
+
+ErrorEncoder 要做三件事：timeout 轉成 504、遮住意料外的 5xx、輸出統一的格式。
+
+\begin{codego}
+func EncodeError(w http.ResponseWriter, r *http.Request, err error) {
+    se := kerrors.FromError(err)
+    code, reason, message := int(se.Code), se.Reason, se.Message
+    switch {
+    case errors.Is(err, context.DeadlineExceeded): // timeout：轉成 504
+        code, reason, message = 504, "TIMEOUT", "request timeout"
+    case code >= 500 && reason == "": // 不是自己主動回的：只寫 log，對外遮起來
+        log.Printf("request_id=%s %v", RequestIDFrom(r.Context()), err)
+        reason, message = "INTERNAL", "internal error"
+    }
+    writeError(w, r, code, reason, message) // 用統一的格式輸出，帶上 request id
+}
+\end{codego}
+
+最後一行的 \code{writeError} 把這三個值和 request id 寫成\chref{ch:api-design}{5}的格式。
+
+判斷「是不是自己主動回的」用的是 \code{reason} 有沒有值：自己建立的 error 一定有 reason，底層直接冒上來的沒有。詳細的內容寫進 log 時帶著 request id，之後才對得起來。
+
+404 和 405 的 handler 直接呼叫同一個 function，格式就一致了：
+
+\begin{codego}
+var NotFound = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+    EncodeError(w, r, kerrors.NotFound("ROUTE_NOT_FOUND", "no such route"))
+})
+\end{codego}
+
+client 自己斷線時，ctx 的 error 是 \code{context.Canceled}。它不是 server 的問題，可以另外歸成一類，不計入 5xx 的 alert。
+
+\section{在 data 層轉換 error}
+
+只靠 ErrorEncoder 遮蔽還不夠。該讓呼叫者知道的錯誤，要在 data 層就轉成有 reason 的 error；沒有轉的，才會落到最後被遮成 \code{INTERNAL}。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.8cm}P{6.4cm}L@{}}
+\toprule
+\hd{情況} & \hd{怎麼判斷} & \hd{轉成} \\
+\midrule
+\endhead
+查不到資料 & \code{errors.Is(err, sql.ErrNoRows)} & 404 與明確的 reason \\*
+違反 unique index & error 是 \code{*mysql.MySQLError}，而且 \code{Number} 是 1062 & 409 與明確的 reason \\*
+MySQL 的連線數滿了 & 同上，\code{Number} 是 1040 & 503 與明確的 reason \\*
+其他 & 不處理，原樣往上回傳 & 由 ErrorEncoder 遮成 500 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\begin{codego}
+var me *mysql.MySQLError
+if errors.As(err, &me) && me.Number == 1062 {
+    return nil, kerrors.Conflict("NAME_TAKEN", "name already exists")
+}
+\end{codego}
+
+兩道防線通常都要有：data 層負責把「意料中的錯誤」說清楚，ErrorEncoder 負責不讓「意料外的錯誤」洩漏。
+
+\section{跨 service 傳遞，以及用 proto 定義 reason}
+
+service A 用 gRPC 呼叫 service B，B 回傳 \code{USER_NOT_FOUND}。Kratos 會把四個欄位放進 gRPC 的狀態裡傳回來，A 這邊用 \code{kerrors.FromError(err)} 還原，拿到的 reason 和 B 回傳的一樣。所以 A 可以用同一套寫法判斷自己的 error 和遠端的 error。
+
+比較大的專案會把 reason 定義成 proto 的 enum，讓它和 API 一起成為合約：
+
+\begin{codego}
+enum ErrorReason {
+  option (errors.default_code) = 500;
+  USER_NOT_FOUND = 0 [(errors.code) = 404];
+  CONTENT_MISSING = 1 [(errors.code) = 400];
+}
+\end{codego}
+
+搭配對應的外掛，會產生建立和判斷這些 error 的 function，不用手寫字串。
+
+\section{比對不到的 request 與 CVE-2026-6993}
+
+前面說過，Kratos v2 會把比對不到的 request 交給 \code{http.DefaultServeMux}。如果程式裡有任何 package 把 handler 註冊在這個全域的 route 上，那些 path 就會意外地對外開放。最典型的是 pprof：
+
+\begin{codego}
+import _ "net/http/pprof" // 這一行會把 /debug/pprof/ 註冊到 http.DefaultServeMux
+\end{codego}
+
+pprof 會暴露程式內部的資訊，不能對外公開。這個問題的編號是 CVE-2026-6993，影響 v2.9.2 和之前的版本。
+
+留在 v2 的處理方式，就是明確指定 \code{NotFoundHandler} 和 \code{MethodNotAllowedHandler}，不讓 request 掉到預設的 route。所以這兩個選項不只是為了格式一致，也是安全上需要的設定。pprof 則應該開在另一個只有內部連得到的 port。
+
+% ============================================================
+\blk{實測}
+
+版本是 Kratos v2.9.2。\code{kratos/03-errors} 的 handler 依名字回傳不同的結果，可以切換成自訂的 ErrorEncoder。\code{open/01-envelope} 可以切換成預設的格式，或是\chref{ch:api-design}{5}那一套統一的格式。
+
+\begin{tbl}[\code{kratos/03-errors}：預設的 ErrorEncoder 與自訂的]
+\begin{xltabular}{\linewidth}{@{}P{3.4cm}LL@{}}
+\toprule
+\hd{handler 做了什麼} & \hd{預設} & \hd{自訂，遮蔽 5xx} \\
+\midrule
+\endhead
+回傳 Kratos 的 404 error & 404，\code{USER_NOT_FOUND} & 相同 \\*
+回傳普通的 Go error & 500，\code{reason} 是空的，\code{message} 是 \code*{dial tcp 10.0.0.8:3306: connect: connection refused} & 500，\code{INTERNAL}，\code*{internal error} \\*
+panic & 500，\code{UNKNOWN}，\code*{unknown request error} & 500，\code{INTERNAL}，\code*{internal error} \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{普通的 error 會洩漏。}預設的情況下，DB 的位址和 port 原封不動地出現在 response 裡。
+
+\textbf{panic 不會洩漏，service 也不會停。}recovery 接住之後回固定的內容，panic 的訊息和 stack 只寫在 server 的 log。之後的 request 照常處理。
+
+\begin{tbl}[\code{open/01-envelope}：預設的格式與統一的格式]
+\begin{xltabular}{\linewidth}{@{}P{3.4cm}LL@{}}
+\toprule
+\hd{request} & \hd{預設} & \hd{統一的格式} \\
+\midrule
+\endhead
+\code*{GET /v1/items/7} & 直接是 \code{{"id":"7","name":"item-07"}} & 外面包一層，有 request id \\*
+\code*{GET /v1/items/999} & 有 \code{code}、\code{reason}、\code{message}、\code{metadata} & 沒有 \code{metadata}，多了 request id \\
+\code*{GET /v1/boom} & 500，\code{reason} 是空的，\code{message} 裡有 DB 的位址 & 500 \code{INTERNAL}，位址只在 server 的 log \\
+\code*{GET /nothing} & 純文字的 \code*{404 page not found} & JSON，\code{ROUTE_NOT_FOUND} \\*
+\code*{POST /v1/items} & 純文字的 404，不是 405 & JSON，405 \code{METHOD_NOT_ALLOWED} \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{method 不對的時候，預設回的是 404。}path 明明存在，呼叫者卻看到 404，會以為是 path 寫錯了。換上 \code{MethodNotAllowedHandler} 之後才是 405。
+
+\textbf{404 和 405 也有 request id。}表示 Filter 包在比對 route 的外面。
+
+其他幾個程式裡看到的同一件事：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.4cm}P{5.6cm}L@{}}
+\toprule
+\hd{程式} & \hd{情況} & \hd{預設的 response} \\
+\midrule
+\endhead
+\code{kratos/04-timeout} & handler 發現 ctx 到期，回傳 \code{ctx.Err()} & 500，\code{reason} 是空的，\code*{context deadline exceeded} \\*
+\code{store/01-crud} & 停掉 MySQL 之後查詢 & 500，\code{reason} 是空的，\code*{dial tcp 127.0.0.1:3306: connect: connection refused} \\
+\code{store/02-pool} & connection pool 的上限比 MySQL 允許的多 & 500，\code{reason} 是空的，\code*{Error 1040: Too many connections} \\
+\code{store/01-crud} & 新增重複的名稱，data 層有轉換 & 409 \code{NAME_TAKEN} \\*
+\code{store/01-crud} & 查不存在的 ID，data 層有轉換 & 404 \code{USER_NOT_FOUND} \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{有沒有在 data 層轉換，結果差很多。}有轉換的是清楚的 404 和 409；沒有轉換的全部變成 500，而且把底層的訊息送了出去。
+
+% ============================================================
+\blk{常見誤解}
+
+\myth{回傳任何 error，Kratos 都會幫忙處理成安全的 response。}
+     {普通的 Go error 會變成 500，原始的訊息直接放進 \code{message}。實測 DB 的位址就這樣回給了呼叫者。}
+
+\myth{404 是 Kratos 回的，所以是統一的格式。}
+     {比對不到的 request 沒有經過 ErrorEncoder。預設是純文字的 \code*{404 page not found}。}
+
+\myth{method 不對時，framework 會回 405。}
+     {v2 預設回的是 404。要自己設定 \code{MethodNotAllowedHandler}。}
+
+\myth{只要有 recovery，panic 的內容就會回給呼叫者。}
+     {recovery 回的是固定的 \code{UNKNOWN}，panic 的內容只在 log 裡。會外洩的是普通的 error，不是 panic。}
+
+\myth{timeout 的時候 Kratos 會回 504。}
+     {\code{ctx.Err()} 是普通的 error，預設變成 500。要在 ErrorEncoder 把它轉成 504。}
+
+\myth{在 ErrorEncoder 把 5xx 遮起來，就不用在 data 層處理 error 了。}
+     {那樣「查不到」和「名稱重複」也會變成 500。意料中的錯誤要在 data 層轉成有 reason 的 error。}
+
+\myth{reason 可以隨時調整成更好懂的字。}
+     {呼叫者的程式是照 reason 判斷的。上線之後改 reason，等於改了合約。}
+
+\myth{\code{NotFoundHandler} 只是為了讓 404 好看一點。}
+     {沒有設定時，比對不到的 request 會掉到全域的預設 route。註冊在那裡的東西，例如 pprof，會被意外公開。}
+
+\myth{自訂 ErrorEncoder 之後，gRPC 的錯誤也會跟著改。}
+     {這些選項只管 HTTP。gRPC 的狀態碼由 Kratos 自己轉換。}
+
+% ============================================================
+\blk{延伸問答}
+
+\qa{怎麼分辨「可以給對方看的 500」和「要遮起來的 500」？}
+   {看它是不是自己主動建立的。自己用 \code{kerrors} 建立的 error 有 reason，表示內容是想過的，可以照樣回。沒有 reason 的 5xx 是底層直接冒上來的，一律遮成 \code{INTERNAL}。}
+
+\qa{對外只給 \code*{internal error}，自己要怎麼查？}
+   {靠 request id。ErrorEncoder 在遮蔽之前，把完整的 error 連同 request id 寫進 log；response 裡也有同一個 request id。對方回報問題時附上它，就找得到那一行。}
+
+\qa{錯誤的轉換應該放在 data、biz 還是 service？}
+   {誰知道這個錯誤的意思，就由誰轉。「MySQL 的 1062」只有 data 看得懂，所以 data 把它轉成「名稱重複」。「名稱太短」是業務規則，由 biz 回。service 通常不用處理，直接往上回傳。}
+
+\qa{client 斷線造成的 error 要怎麼處理？}
+   {那時 ctx 的 error 是 \code{context.Canceled}。對方已經不在了，回什麼他都收不到；重點是不要把它算成 server 的錯誤。在 ErrorEncoder 或 log 的 middleware 裡把它另外歸類，例如記成 499。}
+
+\qa{成功的 response 要包一層的話，怎麼做？}
+   {用 \code{ResponseEncoder}。它拿到 handler 回傳的結果，可以把它放進外層的結構，再加上 request id。和 ErrorEncoder 用同一個結構，成功和失敗的形狀就一致。}
+
+\qa{用 proto 定義 reason 有什麼好處？}
+   {reason 變成和 API 一起審查、一起發布的東西，不會散落在各個檔案的字串裡。產生出來的 function 也讓建立和判斷不會打錯字。}

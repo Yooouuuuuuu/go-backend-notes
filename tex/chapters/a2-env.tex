@@ -1,0 +1,128 @@
+\chapter{環境}
+\label{app:env}
+
+\section{版本}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}L@{}}
+\toprule
+\hd{項目} & \hd{版本} \\
+\midrule
+\endhead
+機器 & 20 個 logical CPU，Windows 上的 WSL（Linux） \\*
+Go & 1.27.3 \\
+Kratos & v2.9.2 \\
+MySQL & 8.4，用 Docker 執行 \\
+Redis & 7，用 Docker 執行 \\
+MySQL 的 driver & \code{github.com/go-sql-driver/mysql} \\
+Redis 的 client & \code{github.com/redis/go-redis/v9} \\
+singleflight & \code{golang.org/x/sync/singleflight} \\*
+ORM & GORM 和 ent，只用在 \code{store/01-crud-gorm} 和 \code{store/01-crud-ent} \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{啟動 MySQL 和 Redis}
+
+\begin{codesh}
+docker run -d --name lab-mysql -e MYSQL_ROOT_PASSWORD=lab -e MYSQL_DATABASE=lab \
+    -p 3306:3306 mysql:8.4
+docker run -d --name lab-redis -p 6379:6379 redis:7
+\end{codesh}
+
+之後用 \code*{docker start lab-mysql lab-redis} 啟動，\code*{docker stop} 停止。實驗裡「停掉 MySQL」「停掉 Redis」用的就是 \code*{docker stop}。
+
+\begin{tbl}[常用的指令]
+\begin{xltabular}{\linewidth}{@{}P{4.2cm}L@{}}
+\toprule
+\hd{目的} & \hd{指令} \\
+\midrule
+\endhead
+確認 MySQL 可以連 & \code*{docker exec lab-mysql mysql -uroot -plab -e "SELECT VERSION()"} \\*
+看 MySQL 正在執行的查詢 & \code*{docker exec lab-mysql mysql -uroot -plab -e "SHOW PROCESSLIST"} \\
+看 MySQL 的連線數上限 & \code*{docker exec lab-mysql mysql -uroot -plab -e "SHOW VARIABLES LIKE 'max_connections'"} \\
+看 Redis 裡的一個 key & \code*{docker exec lab-redis redis-cli GET user:1} \\
+看一個 key 還有幾秒過期 & \code*{docker exec lab-redis redis-cli TTL user:1} \\*
+清空 Redis & \code*{docker exec lab-redis redis-cli FLUSHDB} \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+MySQL 的 container 用的是 UTC。資料裡的時間會比本機的時間早 8 小時。
+
+每一輪實驗之前先清空 Redis，上一輪留下的 nonce、idempotency 的紀錄、rate limit 的計數才不會影響結果。
+
+\section{執行程式}
+
+\begin{codesh}
+go run ./gmp/01-count          # 直接執行
+go run ./store/02-pool 50      # 有些程式接受參數，這裡是 pool 的上限
+go build -o bin/load ./store/load   # 壓力測試的工具先編譯好，計時才不會包含編譯的時間
+./bin/load -url "http://127.0.0.1:8000/slow" -c 200 -n 600
+\end{codesh}
+
+\code{-c} 是同時的連線數，\code{-n} 是 request 的總數。
+
+用 curl 測試的時候，在指令後面加上 \code*{; echo}。response 的結尾沒有換行，連續執行幾個指令時，輸出會接在一起，甚至被下一行蓋掉。
+
+需要同時看 server 的 log 和送 request 的時候，開兩個 terminal：一個執行 server，一個送 request。
+
+\section{Kratos 的工具}
+
+\begin{codesh}
+go install github.com/go-kratos/kratos/cmd/kratos/v2@latest
+export PATH=$PATH:$(go env GOPATH)/bin    # 沒有這一行會找不到 kratos 這個指令
+kratos new helloworld
+\end{codesh}
+
+用 v2 的工具建立的專案，內容是 v3 的範本（附錄 C）。
+
+ent 的程式碼產生器在 Go 1.27 上要先升級一個依賴：
+
+\begin{codesh}
+go get golang.org/x/tools@latest
+go run -mod=mod entgo.io/ent/cmd/ent generate ./store/01-crud-ent/ent/schema
+\end{codesh}
+
+兩個指令之間不要執行 \code*{go mod tidy}。
+
+\section{產生這份 PDF}
+
+這份文件的原始檔在專案的 \code{tex/} 底下，用 XeLaTeX 編譯。
+
+\begin{codesh}
+cd tex
+make        # 產生 ../go-backend-notes.pdf
+\end{codesh}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}L@{}}
+\toprule
+\hd{需要} & \hd{說明} \\
+\midrule
+\endhead
+XeLaTeX 與 latexmk & TeX Live 裡都有 \\*
+字型 & Noto Serif CJK TC、Noto Sans CJK TC、Noto Sans Mono CJK TC \\*
+Python 3 & \code{tools/} 底下的兩個小工具會用到 \\*
+pikepdf & 選用。沒有的話 PDF 的版面一樣，只是從 PDF 複製少數符號時可能變成別的字元 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\begin{tbl}[\code{tex/} 底下的檔案]
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}L@{}}
+\toprule
+\hd{檔案} & \hd{內容} \\
+\midrule
+\endhead
+\code{main.tex} & 主檔：封面、目錄、每一章的順序 \\*
+\code{preamble.tex} & 版面、字型、表格、程式碼區塊、色塊的定義 \\
+\code{chapters/} & 每一章一個檔案 \\
+\code{tools/} & 編譯前後執行的兩個 script \\
+\code{Makefile} & 編譯的步驟 \\*
+\code{build/} & 編譯時產生的暫存檔，不用放進版本控制 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+專案的 \code{.gitignore} 要包含 \code{bin/} 和 \code{tex/build/}。

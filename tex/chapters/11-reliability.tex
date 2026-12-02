@@ -1,0 +1,289 @@
+\chapter{可靠性：at least once 與 outbox}
+\label{ch:reliability}
+
+\begin{gist}
+兩個系統之間隔著網路的時候，送的一方永遠沒辦法確定對方有沒有收到。沒有回應，可能是沒送到，也可能是送到了、只是回應在路上掉了。所以選擇只有兩個：不重送，可能會漏；重送，可能會重複。重要的事件選重送，再由收的一方去重，兩邊合起來的效果才是「剛好處理一次」。
+
+要保證不漏，還有一個前提：事件本身不能不見。做法是 outbox：把「要送的事件」和業務的資料寫在同一個 DB transaction 裡，另外由背景的程式讀出來送，送成功才標成完成。程式在任何時間點掛掉，重啟之後都接得下去。
+\end{gist}
+
+% ============================================================
+\blk{原理}
+
+\section{送的一方分不出兩種失敗}
+
+送出一個 request 之後沒有等到 response，背後有兩種完全不同的情況。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{5.4cm}LL@{}}
+\toprule
+\hd{實際發生的事} & \hd{送的一方看到的} & \hd{正確的處理} \\
+\midrule
+\endhead
+request 沒有送到對方 & timeout 或連線錯誤 & 再送一次 \\*
+request 送到了，對方也處理了，但 response 沒有回來 & timeout 或連線錯誤 & 不要再送 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+兩種情況在送的一方看起來一模一樣。\chref{ch:webhook}{10}的實測裡，接收方第一次就處理完了，只是回應得太慢，送出方還是只能當成失敗再送一次。這不是哪一邊寫得不好，而是只靠一來一回的訊息，沒有辦法區分。
+
+\section{三種保證}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.0cm}LL@{}}
+\toprule
+\hd{保證} & \hd{做法} & \hd{結果} \\
+\midrule
+\endhead
+at most once & 送一次，失敗就算了 & 不會重複，但可能漏。適合掉了也沒關係的資料，例如統計用的事件 \\*
+at least once & 沒有確認成功就一直重送 & 不會漏，但可能重複。大部分重要的事件用這一種 \\*
+exactly once & 傳輸的層次做不到 & 實際的做法是 at least once，加上收的一方去重 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+所謂「剛好一次」，指的是處理的效果，不是傳送的次數。訊息還是可能送到好幾次，只是第二次之後不會再產生作用。這需要兩邊各做一半：
+
+\begin{itemize}
+  \item 送的一方保證不漏：沒有確認成功就重送，而且事件不會因為程式重啟而消失。
+  \item 收的一方保證不重複處理：用事件的 ID 去重，或是讓處理本身做幾次結果都一樣。
+\end{itemize}
+
+這和\chref{ch:idem}{8}的 idempotency key 是同一件事，只是角色換了：那裡是呼叫者 retry、我們去重，這裡是我們 retry、對方去重。
+
+\section{事件不能憑空消失}
+
+「業務做完之後送出通知」看起來是兩個步驟，問題出在兩個步驟之間。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{6.2cm}L@{}}
+\toprule
+\hd{寫法} & \hd{程式在兩步之間掛掉的結果} \\
+\midrule
+\endhead
+先寫 DB，再送通知 & 訂單已經付款，通知永遠沒有送出去 \\*
+先送通知，再寫 DB & 對方收到「已付款」，我們的 DB 裡卻沒有這筆紀錄 \\*
+寫 DB 之後，把事件放進記憶體裡的 queue & 和第一種一樣，queue 跟著程式一起消失 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+根本的原因是：DB 和「送出去」是兩個各自獨立的動作，沒有辦法一起成功或一起失敗。
+
+\section{outbox}
+
+解法是把第二個動作也變成寫 DB。在同一個 transaction 裡，除了改業務的資料，還在一張專門的 table 裡新增一筆「有一個事件要送」。這張 table 叫 outbox。
+
+\begin{codeout}
+BEGIN;
+UPDATE orders SET status = 'PAID' WHERE id = 1001 AND status = 'PENDING';
+INSERT INTO outbox (event_id, type, payload, status)
+     VALUES ('evt_3f9a1c', 'order.paid', '{"order_id":"1001"}', 'PENDING');
+COMMIT;
+\end{codeout}
+
+transaction 保證這兩筆一起成功或一起失敗。訂單變成已付款，就一定有一筆事件等著送；transaction 失敗，兩邊都沒有。
+
+接著由背景的程式處理這張 table：
+
+\begin{enumerate}
+  \item 找出狀態是待送的事件。
+  \item 送出去。
+  \item 對方回 2xx，才把這一筆標成完成。
+  \item 失敗的話，記下已經試了幾次、下一次什麼時候再試。
+\end{enumerate}
+
+\begin{figbox}
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  >={Stealth[length=2.2mm,width=1.7mm]},
+  bx/.style={draw=accent,line width=0.6pt,rounded corners=2.5pt,fill=accentlight,minimum width=2.6cm,minimum height=1.0cm,align=center,inner sep=2pt},
+  db/.style={draw=muted,line width=0.6pt,rounded corners=2.5pt,fill=white,minimum width=3.3cm,minimum height=2.3cm},
+  rowbox/.style={draw=accent,line width=0.5pt,fill=white,rounded corners=1.5pt,minimum width=2.7cm,minimum height=0.55cm,font=\sffamily\scriptsize},
+  lab/.style={font=\sffamily\scriptsize,text=muted,inner sep=2pt,align=center},
+]
+\node[bx] (API) at (0,0) {\textbf{API 的 handler}\\{\scriptsize 處理付款}};
+\node[db] (DB) at (4.9,0) {};
+\node[anchor=north,font=\sffamily\bfseries\scriptsize,text=muted] at (DB.north) {DB};
+\node[rowbox] (R1) at (4.9,0.15) {orders：已付款};
+\node[rowbox] (R2) at (4.9,-0.6) {outbox：待送的事件};
+\node[bx] (W) at (9.4,-0.6) {\textbf{背景的 worker}\\{\scriptsize 讀出來、送、標成完成}};
+\node[bx,fill=white,draw=muted] (X) at (13.2,-0.6) {\textbf{接收方}};
+\draw[->,accent,line width=0.9pt] (API.east) -- (DB.west);
+\node[lab,anchor=south] at (2.3,0.08) {同一個\\transaction};
+\draw[->,accent,line width=0.9pt] (R2.east) -- (W.west);
+\draw[->,accent,line width=0.9pt] (W.east) -- (X.west);
+\node[lab,anchor=south] at (11.45,-0.56) {HTTP};
+\end{tikzpicture}
+\end{figbox}
+\figcaption[outbox 的流程]{handler 只寫 DB。送出去的工作由另一個程式做。}
+
+程式在任何一步掛掉的結果：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{5.4cm}L@{}}
+\toprule
+\hd{掛掉的時間點} & \hd{重啟之後} \\
+\midrule
+\endhead
+transaction 還沒 commit & 訂單和事件都沒有寫進去，等於沒發生過 \\*
+commit 之後、送出之前 & 事件還在 outbox 裡，狀態是待送，會被送出去 \\*
+送出之後、標成完成之前 & 事件的狀態還是待送，會再送一次。這就是重複的來源 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+最後一列說明了為什麼 outbox 給的是 at least once。要不漏，就要「送成功才標記」；而送成功和標記之間，一定有一個空隙。
+
+\section{好幾個 worker 同時處理 outbox}
+
+service 通常不只一個 instance，每個都有自己的 worker 在掃同一張 table。不處理的話，同一筆事件會被每個 worker 各送一次。
+
+做法是讓 worker 先「搶」到這一筆，才去送。搶的動作用一個帶條件的 \code{UPDATE}：
+
+\begin{codeout}
+UPDATE outbox
+   SET status = 'SENDING', locked_until = NOW() + INTERVAL 30 SECOND
+ WHERE id = 42 AND status = 'PENDING';
+\end{codeout}
+
+這個 \code{UPDATE} 影響的 row 數是 1，才表示搶到了；是 0，表示別的 worker 先搶走了。這和\chref{ch:mysql-write}{19}扣庫存的寫法是同一個道理：把「檢查」和「修改」放在同一個 SQL 裡。\code{locked_until} 是保險：搶到的 worker 如果掛了，時間一過，這一筆可以被別人重新搶走。
+
+\section{retry 的設計}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.4cm}L@{}}
+\toprule
+\hd{項目} & \hd{做法} \\
+\midrule
+\endhead
+哪些錯誤要 retry & timeout、連不上、5xx、429。對方回 4xx 表示這個 request 本身有問題，再送也一樣 \\*
+間隔 & 一次比一次長，通常是每次加倍，並且設一個最長的間隔 \\
+加上隨機 & 在間隔上加一點隨機的時間。否則對方恢復的那一刻，所有積著的事件會在同一秒一起送到 \\
+上限 & 次數或總時間到了就停，標成失敗 \\*
+停了之後 & 留下紀錄，發 alert，提供查詢和手動重送。不能默默丟掉 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+下一次什麼時候再試，要記在 DB 或 Redis 裡，不能只靠 worker 在記憶體裡 sleep。否則程式重啟，等待中的重試就全部不見了。
+
+\section{對方壞掉的時候不拖累別人}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{5.4cm}L@{}}
+\toprule
+\hd{問題} & \hd{做法} \\
+\midrule
+\endhead
+一個很慢的接收方占住所有的 worker & 按接收方隔離：各自有同時送的上限和各自的 queue \\*
+對方長時間失敗 & circuit breaker：暫停對它送，定期試一次，恢復之後再補送 \\
+對方恢復後，積著的事件一次湧過去 & retry 的間隔加上隨機，並且限制對每個接收方送的速度 \\
+事件的順序 & 不保證。事件帶著時間或版本，由對方判斷新舊 \\*
+對方說沒有收到 & 查詢的 API、重送的功能、每一次 delivery 的紀錄 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{幾種在背景處理的做法}
+
+「先回應，之後在背景做」有好幾種實作的方式，差別在程式重啟時會不會掉資料。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.9cm}P{3.2cm}L@{}}
+\toprule
+\hd{做法} & \hd{需要什麼} & \hd{特性} \\
+\midrule
+\endhead
+記憶體裡的 queue，加上 goroutine & 只有 Go & 最簡單。程式一重啟，還沒送的就全部不見 \\*
+Redis 當 queue & Redis 的 List 或 Stream & 快，跨 instance 共用。Redis 掛掉時可能掉資料 \\*
+outbox & DB & 事件和業務的資料一起寫入，不會漏。要自己寫掃描和重試 \\*
+message queue & 另外一套系統 & 專門做這件事：保存、重試、多個消費者都有。但「寫 DB」和「送進 queue」仍然是兩個動作，重要的事件還是要搭配 outbox \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+沒有 message queue 的系統，常見的組合是用 DB 的 outbox 保證不漏，再用 Redis 的 sorted set 排重試的時間：把下一次要試的時間當成分數，worker 定期拿出已經到期的那幾筆。
+
+\section{Webhook 和 message queue}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.0cm}LL@{}}
+\toprule
+ & \hd{message queue} & \hd{Webhook} \\
+\midrule
+\endhead
+誰連誰 & 消費者主動連到 queue 來拿 & 送出方主動連到接收方 \\*
+適合的對象 & 公司內部的 service & 公司外部的系統 \\
+保存和重試 & queue 負責 & 送出方自己做 \\
+對方停機 & 訊息留在 queue 裡，對方回來再拿 & 送出方要一直重試，到上限就放棄 \\*
+安全 & 內部的網路和權限 & 公開的網址，一定要簽名 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+兩者解決的是同一個問題：把「事情發生了」可靠地告訴另一個系統。內部可以讓對方連進 queue；跨公司沒辦法，所以改成我們打過去，原本 queue 做的保存、重試、去重，就要兩邊自己補上。
+
+\section{最後的保險：查詢與對帳}
+
+不論做得多仔細，還是會有送不到的時候：對方停機超過重試的期限、網址填錯、雙方的 bug。所以通知不能是唯一的管道。
+
+\begin{itemize}
+  \item \textbf{查詢的 API。}對方隨時可以用編號來問現在的狀態。
+  \item \textbf{事件清單。}對方可以拿「某個時間點之後的所有事件」，自己補上漏掉的。
+  \item \textbf{對帳。}定期比對兩邊的紀錄，例如每天產生一份當天所有交易的清單，找出不一致的地方。
+\end{itemize}
+
+通知是為了快，查詢和對帳是為了對。
+
+% ============================================================
+\blk{常見誤解}
+
+\myth{只要做得夠仔細，可以保證訊息剛好送到一次。}
+     {送的一方分不出「沒送到」和「送到了但回應掉了」。能保證的是 at least once，再靠收的一方去重。}
+
+\myth{exactly once 是指訊息只會被傳送一次。}
+     {它指的是處理的效果只發生一次。訊息還是可能送到好幾次。}
+
+\myth{先寫 DB，成功之後再送通知，這樣就不會漏。}
+     {程式在兩步之間掛掉，DB 已經改了，通知卻永遠沒有送。要用 outbox 把兩件事放進同一個 transaction。}
+
+\myth{用了 outbox 就不會重複。}
+     {outbox 保證的是不漏。送出之後、標成完成之前掛掉，重啟後會再送一次。}
+
+\myth{把事件放進記憶體裡的 queue，用 goroutine 慢慢送就好。}
+     {程式一重啟，queue 裡的東西就不見了。實測放棄之後的事件只留在記憶體，沒有任何地方可以補送。}
+
+\myth{有了 message queue，就不需要 outbox。}
+     {「寫 DB」和「送進 queue」還是兩個動作，中間掛掉一樣會漏。}
+
+\myth{失敗就立刻重試，越快越好。}
+     {對方多半是撐不住才失敗的。立刻重試、而且所有人一起重試，只會讓它更難恢復。間隔要拉長，並且加上隨機。}
+
+\myth{重試到上限還是失敗，把事件丟掉就好。}
+     {要留下紀錄、發 alert、提供手動重送。默默丟掉，等於之前的保證都白做了。}
+
+\myth{對方回 4xx 也應該重試。}
+     {4xx 表示 request 本身有問題，例如簽名不對、網址不存在，再送幾次都一樣。應該直接標成失敗，通知對方。429 是例外。}
+
+% ============================================================
+\blk{延伸問答}
+
+\qa{outbox 的 worker 多久掃一次？}
+   {這是延遲和 DB 負擔之間的取捨。常見的是每幾百毫秒到幾秒一次。想要更即時，可以在 transaction commit 之後主動通知 worker 馬上處理，定期的掃描只用來補上漏掉的。}
+
+\qa{outbox 的 table 會不會越來越大？}
+   {會，所以要定期清理。標成完成的事件保留一段時間供查詢，之後刪掉或搬到別的地方。掃描的查詢只看待送的那些，在狀態和下一次重試的時間上要有 index。}
+
+\qa{收的一方用什麼去重？}
+   {兩種。用 Redis 的「不存在才寫入」記下 event ID，快，但要設定夠長的 TTL。或是在 DB 裡對 event ID 建立 unique index，把「記錄這個事件」和「處理這個事件」放在同一個 transaction 裡，這樣最可靠。}
+
+\qa{去重的紀錄和實際的處理，哪一個先做？}
+   {如果先記錄再處理，處理到一半掛掉，重送的事件會被當成重複而略過，等於漏了。如果先處理再記錄，掛在中間會處理兩次。最好的做法是兩個放進同一個 DB transaction；做不到的話，就讓處理本身做幾次結果都一樣。}
+
+\qa{事件的順序很重要的時候怎麼辦？}
+   {不要依賴送到的順序。每個事件帶著資源的版本或更新時間，收的一方只接受比手上更新的。或是把通知只當成「有變化」的訊號，收到之後反過來查最新的狀態。}
+
+\qa{什麼時候該用 message queue，而不是自己寫 outbox 加 worker？}
+   {事件的種類多、消費者多、量大的時候。保存、重試、多個消費者各自的進度，這些 queue 都做好了。只有一兩種事件、一個接收方的時候，outbox 加上一個 worker 比較容易維護，也少一套系統要顧。}

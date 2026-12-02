@@ -1,0 +1,426 @@
+\chapter{interface 與依賴的方向}
+\label{ch:interface}
+
+\begin{gist}
+Go 的 interface 是一張「我需要對方會做哪些事」的清單。一個型別只要有清單上的每一個 method，就自動算是符合，不需要另外宣告。因為這樣，interface 可以由「要用的那一方」來定義：business logic 寫下它需要的 \code{UserRepo}，資料層去實作它。
+
+結果是 import 的方向反過來：資料層 import business logic，business logic 完全不知道資料層的存在。測試時換一個假的實作進去就好，不需要 DB；之後要加 cache 或換一種儲存的方式，business logic 一行都不用改。
+\end{gist}
+
+% ============================================================
+\blk{原理}
+
+\section{interface 是什麼}
+
+\begin{codego}
+type UserRepo interface {
+    FindByName(name string) (*User, error)
+    Save(u *User) error
+}
+\end{codego}
+
+interface 只列出 method 的名字、參數和回傳值，沒有實作，也沒有欄位。任何型別只要有這兩個 method，就可以被當成 \code{UserRepo} 使用。Go 沒有 \code{implements} 這種關鍵字：型別不需要、也沒有地方宣告自己實作了哪個 interface。
+
+符不符合由 compiler 檢查。檢查發生在「把一個具體的型別交給 interface」的那一行，可能是 assign、傳參數，或是 return：
+
+\begin{codego}
+func NewUserRepo() biz.UserRepo {
+    return &userRepo{rows: map[string]*biz.User{}} // compiler 在這一行檢查
+}
+\end{codego}
+
+少一個 method，這一行就 compile 不過，訊息會指出缺的是哪一個，例如 \code{*userRepo does not implement biz.UserRepo (missing method Delete)}。
+
+三個性質：
+
+\begin{itemize}
+  \item \textbf{型別和 interface 互相不用知道對方。}先有型別、後來才有人替它定義 interface，也可以。
+  \item \textbf{一個型別可以同時符合很多個 interface。}每個使用者只列出自己需要的那幾個 method。
+  \item \textbf{interface 越小，越容易被符合。}標準函式庫最常用的 \code{io.Reader}、\code{io.Writer}、\code{error}，都只有一個 method。
+\end{itemize}
+
+\section{function、method 與 receiver}
+
+\code{func} 後面多一個括號的是 method，沒有的是普通的 function：
+
+\begin{codego}
+func NewUserRepo() biz.UserRepo            // function
+func (r *userRepo) Save(u *biz.User) error // method，屬於 userRepo
+\end{codego}
+
+\code{(r *userRepo)} 叫 receiver，表示這個 method 屬於 \code{userRepo}。\code{r} 相當於其他語言的 \code{this} 或 \code{self}，只是名字要自己取。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.0cm}LL@{}}
+\toprule
+ & \hd{\code{NewXxx}} & \hd{method} \\
+\midrule
+\endhead
+是什麼 & 普通的 function。Go 沒有 constructor，習慣用這個名字 & 掛在某個型別上的 function \\*
+怎麼呼叫 & \code{data.NewUserRepo()} & \code{repo.Save(u)}，要先有一個 \code{repo} \\*
+做什麼 & 把東西組起來。程式啟動時跑一次 & 做事。每個 request 都會跑 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+名字的第一個字母決定別人看不看得到：大寫開頭的可以被別的 package 使用，小寫開頭的只有同一個 package 看得到。\code{userRepo} 是小寫，所以外面唯一能拿到它的方式，是呼叫 \code{NewUserRepo}。
+
+receiver 可以是 pointer，寫成 \code{*userRepo}；也可以是值，寫成 \code{userRepo}。兩種寫法會影響型別符不符合 interface。method 用 pointer receiver 定義的時候，只有 \code{*userRepo} 符合，\code{userRepo} 的值不符合，compile 的訊息是 \code{method Save has pointer receiver}。
+
+實務上的選擇很簡單：帶著連線或 lock、或是會修改自己欄位的型別，一律用 pointer receiver，而且同一個型別的 method 都用同一種。
+
+\section{依賴的方向}
+
+「A 依賴 B」在 Go 裡的意思很具體：A 的程式碼寫了 \code{import B}。依賴有方向，而且 Go 不允許兩個 package 互相 import。
+
+直覺的寫法是：business logic 需要存取資料，所以 business logic import 資料層，直接呼叫它的 function。這樣可以運作，但是最應該穩定的業務規則，被最容易變動的技術細節綁住了。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{6.0cm}L@{}}
+\toprule
+\hd{想做的事} & \hd{遇到的問題} \\
+\midrule
+\endhead
+測試業務規則 & 一定要有一個真的 MySQL \\*
+在 MySQL 前面加一層 Redis 的 cache & 要改 business logic 的程式碼，但業務規則明明沒有變 \\*
+把手寫的 SQL 換成 ORM & 同上 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+反過來的寫法是：business logic 自己定義一個 interface，說出「我需要有人能幫我查和存」。資料層 import business logic，實作這個 interface。以下用 \code{biz} 表示 business logic 的 package，\code{data} 表示資料層的 package，和專案裡 \code{demo/layers/} 的目錄一致。
+
+\begin{figbox}
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  >={Stealth[length=2.2mm,width=1.7mm]},
+  pkg/.style={draw=accent,line width=0.6pt,rounded corners=2.5pt,fill=accentlight,minimum width=5.0cm,minimum height=2.75cm},
+  mainbox/.style={draw=muted,line width=0.6pt,rounded corners=2.5pt,fill=white,minimum width=9.0cm,minimum height=0.85cm,align=center},
+  item/.style={draw=accent,line width=0.5pt,fill=white,rounded corners=1.5pt,minimum width=4.6cm,minimum height=0.52cm,font=\sffamily\scriptsize,inner sep=2pt},
+  lab/.style={font=\sffamily\scriptsize,text=muted,inner sep=2pt,align=center},
+]
+\node[mainbox] (MAIN) at (6.95,3.6) {\textbf{main}\quad 建立兩邊的東西，把 repo 交給 usecase};
+\node[pkg] (BIZ) at (2.5,0.85) {};
+\node[pkg] (DATA) at (11.4,0.85) {};
+\node[anchor=north west,font=\sffamily\bfseries\small,text=accent] at ($(BIZ.north west)+(0.12,-0.06)$) {biz\quad business logic};
+\node[anchor=north west,font=\sffamily\bfseries\small,text=accent] at ($(DATA.north west)+(0.12,-0.06)$) {data\quad 資料層};
+\node[item] (B1) at (2.5,1.25) {User（struct）};
+\node[item] (B2) at (2.5,0.60) {UserRepo（interface）};
+\node[item] (B3) at (2.5,-0.05) {UserUsecase：只認得 UserRepo};
+\node[item] (D1) at (11.4,0.60) {userRepo（struct）};
+% import：data 指向 biz
+\draw[->,accent,line width=0.9pt] (D1.west) -- (B2.east);
+\node[lab,anchor=south] at (6.95,0.62) {import，並且實作它};
+% 執行時的呼叫：biz 到 data
+\draw[->,muted,line width=0.9pt,densely dashed] (B3.east) -| (D1.south);
+\node[lab,anchor=north] at (6.95,-0.13) {執行時由 biz 呼叫 data};
+% main import 兩邊
+\draw[->,accent,line width=0.9pt] (3.6,3.175) -- (3.6,2.225);
+\draw[->,accent,line width=0.9pt] (10.3,3.175) -- (10.3,2.225);
+\node[lab,anchor=west] at (3.65,2.7) {import};
+\node[lab,anchor=east] at (10.25,2.7) {import};
+\end{tikzpicture}
+\end{figbox}
+\figcaption[三層的 import 方向與呼叫方向]{實線是 import 的方向，虛線是執行時呼叫的方向。biz 沒有任何往外的 import。}
+
+這裡有兩個方向，它們現在是相反的：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}P{3.6cm}L@{}}
+\toprule
+ & \hd{方向} & \hd{說明} \\
+\midrule
+\endhead
+執行時誰呼叫誰 & biz 呼叫 data & \code{uc.repo.Save(u)} 實際執行的是 data 的程式碼。這個方向沒有變 \\*
+程式碼誰 import 誰 & data import biz & 原本是 biz import data，現在反過來。反轉的是這一個 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+這個做法叫 dependency inversion。一句話：interface 由使用的一方定義，由提供的一方實作。
+
+\section{一個檔案的固定形狀}
+
+分層的專案裡，幾乎每個檔案都是同一個形狀。以 \code{demo/layers/biz/user.go} 為例：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{0.9cm}P{6.2cm}L@{}}
+\toprule
+\hd{步驟} & \hd{程式碼} & \hd{在做什麼} \\
+\midrule
+\endhead
+1 & \code{type User struct} & 定義資料有哪些欄位 \\*
+2 & \code{type UserRepo interface} & 定義規格：我需要有人能幫我做哪些事 \\
+3 & \code{type UserUsecase struct} & 定義執行的人，以及它要帶著的工具（一個 \code{UserRepo}） \\
+4 & \code{func NewUserUsecase} & 建立執行的人，把工具裝進去 \\*
+5 & \code{func (uc *UserUsecase) Register} & 執行的人做的事，也就是業務規則 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+第 3 步和第 1 步一樣，只是定義形狀，還沒有建立任何東西。建立是第 4 步。
+
+資料層是同一個形狀再來一次：\code{type userRepo struct} 帶著 DB 的連線，\code{func NewUserRepo} 建立它，\code{func (r *userRepo) FindByName} 和 \code{Save} 把 interface 要求的事做出來。
+
+\textbf{定義和執行是兩個階段。}\code{type} 和 \code{func} 只是定義，寫完什麼事都還沒有發生。真的建立東西、呼叫 method，是從 \code{main} 開始：
+
+\begin{codego}
+repo := data.NewUserRepo()     // 先建立資料層的實作
+uc := biz.NewUserUsecase(repo) // 把它交給 business logic
+u, err := uc.Register("alice") // 這時才真的執行
+\end{codego}
+
+\code{main} 是唯一同時認識兩邊的地方。「需要的東西由外面傳進來，不是自己在裡面建立」，這個做法叫 dependency injection。依賴變多之後，\code{main} 裡這種組裝的程式碼會很長，可以用工具產生，見\chref{ch:kratos-layout}{12}的 Wire。
+
+\section{compiler 會擋住反方向的 import}
+
+\code{data} 已經 import 了 \code{biz}。如果有人在 \code{biz} 裡 import \code{data}，就成了循環，Go 會拒絕 compile：
+
+\begin{codeout}
+package github.com/Yooouuuuuuu/go-backend-notes/demo/layers/biz
+    imports github.com/Yooouuuuuuu/go-backend-notes/demo/layers/data from user.go
+    imports github.com/Yooouuuuuuu/go-backend-notes/demo/layers/biz from user.go:
+        import cycle not allowed
+\end{codeout}
+
+所以「business logic 不碰資料層」不只是團隊的約定，compiler 會把關。
+
+\section{好處：測試與替換}
+
+\begin{itemize}
+  \item \textbf{測試。}在 \code{biz} 的測試檔裡寫一個假的 \code{fakeRepo}，用 map 存資料。它有 \code{FindByName} 和 \code{Save} 兩個 method，所以自動符合 \code{UserRepo}。測試業務規則時把它傳進 \code{NewUserUsecase}，不需要 DB，跑得也快。
+  \item \textbf{替換。}要加 cache、換成 ORM，或是改成呼叫另一個 service，都是寫一個新的型別實作同樣的 method，然後在 \code{main} 換掉傳進去的東西。\code{biz/user.go} 不用改。
+\end{itemize}
+
+加 cache 有兩種寫法：直接寫在原本的 repo 裡，或是另外寫一個型別，把原本的 repo 包在裡面，先查 cache、沒有再問裡面那一個。兩種都只動資料層。
+
+\section{三種物件：DTO、DO、PO}
+
+分層之後，每一層有自己的資料形狀，在層與層的交界做一次轉換。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{1.0cm}P{3.9cm}P{2.6cm}P{2.9cm}L@{}}
+\toprule
+\hd{縮寫} & \hd{全名} & \hd{面對誰} & \hd{放在哪一層} & \hd{形狀由什麼決定} \\
+\midrule
+\endhead
+DTO & Data Transfer Object & API 的呼叫者 & 最外面的 API 層 & 對外承諾的格式 \\*
+DO & Domain Object & 業務規則 & business logic & 業務上的概念 \\*
+PO & Persistent Object & DB & 資料層 & table 的欄位 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+以「註冊」為例，三者的欄位都不一樣：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.3cm}P{5.6cm}L@{}}
+\toprule
+\hd{物件} & \hd{欄位} & \hd{說明} \\
+\midrule
+\endhead
+DTO（request） & \code{Name}、\code{Password} & 明文的密碼只存在這裡 \\*
+DTO（response） & \code{Id}、\code{Name} & \code{Id} 用字串，避免 JavaScript 處理很大的整數時失準 \\*
+DO & \code{ID}、\code{Name} & 只有業務規則用得到的欄位 \\*
+PO & \code{ID}、\code{Name}、\code{PasswordHash}、\code{CreatedAt}、\code{DeletedAt} & 和 table 一欄對一欄 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\begin{tbl}[誰負責轉換]
+\begin{xltabular}{\linewidth}{@{}P{2.4cm}P{3.4cm}L@{}}
+\toprule
+\hd{層} & \hd{轉換} & \hd{做法} \\
+\midrule
+\endhead
+API 層 & DTO 與 DO 之間 & 把 request 拆成參數去呼叫 business logic，再把回傳的 DO 組成 response \\*
+資料層 & DO 與 PO 之間 & 從 DB 讀出 PO，只挑業務需要的欄位組成 DO \\*
+business logic & 不轉換 & 只認得 DO，兩邊的細節都不知道 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+不用同一個 struct 從頭用到尾，有三個理由：
+
+\begin{itemize}
+  \item \textbf{會洩漏。}struct 裡有 \code{PasswordHash}，直接當成 response 回傳，就送出去了。
+  \item \textbf{request 和 response 本來就不一樣。}request 有密碼、沒有 ID；response 有 ID、沒有密碼。
+  \item \textbf{會綁死。}table 改一個欄位的名字，API 回應的格式就跟著變，所有的呼叫者一起壞掉。
+\end{itemize}
+
+DTO 的資料來自 DO，但它的形狀是對外的承諾，不跟著 DO 改。DO 可以在內部隨時調整，DTO 一改，別人的程式就壞了。例如 business logic 把 \code{Name} 拆成 \code{FirstName} 和 \code{LastName}，API 層的轉換把它們接回一個 \code{Name}，呼叫者不會有感覺。
+
+三種物件也不一定是一對一。一個 DTO 可以由好幾個 DO 組成，例如訂單的詳細資料同時有訂單、使用者、商品。也有 DTO 沒有對應的 DO，例如明文的密碼、分頁的參數。
+
+可以省掉的是 PO。table 的欄位和業務需要的幾乎一樣時，很多專案只留 DO，資料層直接用它，\code{demo/layers} 就是這樣。判斷的方式是：table 裡有沒有業務不應該看到、或是不關心的欄位。
+
+struct 屬於哪一層，是由檔案放在哪個 package 決定的，不是寫在型別的名字上。\code*{type biz.User struct} 這種寫法不能 compile。在 \code{biz} 裡定義 \code*{type User struct}，從外面使用的時候才寫成 \code*{biz.User}。
+
+\section{interface 的大小與位置}
+
+\begin{itemize}
+  \item \textbf{誰要用，誰定義。}interface 放在使用它的 package 裡，不是放在實作它的 package 裡。
+  \item \textbf{只列出自己需要的 method。}所以 interface 通常很小。同一個實作被兩個地方使用，兩邊可以各定義一個不同的小 interface。
+  \item \textbf{通常一個業務對象一個。}例如 \code{UserRepo}、\code{OrderRepo}。
+  \item \textbf{需要的時候才抽。}有第二個實作，或是測試需要換掉它，才定義 interface。替每個 struct 都預先配一個 interface，只是多一層要維護的東西。
+\end{itemize}
+
+interface 每加一個 method，所有的實作都要跟著加，包括測試用的假實作。沒有跟上的地方會 compile 不過，所以不會漏改，但這也是 interface 要小的原因。
+
+\begin{tbl}[改動的時候要動哪裡]
+\begin{xltabular}{\linewidth}{@{}P{5.6cm}LP{1.6cm}@{}}
+\toprule
+\hd{要做的事} & \hd{改哪裡} & \hd{多常遇到} \\
+\midrule
+\endhead
+新增業務功能，或是修改現有的規則 & 步驟 5：在 usecase 上加 method 或改 method & 最常 \\*
+需要資料層多做一種事，例如新的查法 & 步驟 2 的 interface 加一行，資料層和測試用的假實作各加一個 method & 常常跟著上一項 \\*
+資料多一個屬性 & 步驟 1 的 struct，以及資料層的 SQL。interface 不用改，因為 \code{Save(u *User)} 傳的是整個 \code{User} & 偶爾 \\*
+usecase 要多帶一個工具，例如寄信的元件 & 步驟 3 和步驟 4 & 很少 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{這樣分層值不值得。}對小程式不值得，\code{demo/layers} 做的事直接寫只要十行。分層是先付一筆固定的成本，每個功能多十幾行樣板；換來的是測試不需要 DB、換儲存的方式不動 business logic、多個人可以各改各的層。程式越大、維護的人越多、活得越久，這筆成本越划算。
+
+\section{interface 的值與 nil}
+
+一個 interface 的值，裡面有兩格：一格記實際的型別，一格記那個型別的值。兩格都是空的，這個 interface 才等於 \code{nil}。
+
+\begin{codego}
+func find() error {
+    var e *MyErr // 一個 nil 的 pointer
+    return e     // 回傳的 error 不是 nil
+}
+
+err := find()
+fmt.Println(err == nil) // false
+\end{codego}
+
+回傳的那個 interface，型別那一格是 \code{*MyErr}，值那一格是 \code{nil}。型別那一格有東西，所以它不等於 \code{nil}，呼叫的人會以為出錯了。避免的方法是：沒有錯誤的時候直接寫 \code{return nil}，不要回傳一個具體型別的 nil pointer。
+
+要從 interface 取回具體的型別，用 type assertion：\code{v, ok := x.(T)}。\code{ok} 是 \code{false}，表示裡面裝的不是這個型別。\chref{ch:context}{3}從 ctx 取資料的 \code{ctx.Value(ctxKey{}).(int64)} 就是這個寫法。error 則用 \code{errors.Is} 和 \code{errors.As}，它們會沿著包裝過的 error 一層一層往裡面找。
+
+\section{embedding}
+
+在 interface 裡只寫另一個 interface 的名字，表示把它的 method 全部包含進來：
+
+\begin{codego}
+type ReadWriter interface {
+    Reader
+    Writer
+}
+\end{codego}
+
+標準函式庫的 \code{io.ReadWriter} 就是這樣定義的。符合 \code{ReadWriter} 的值一定也符合 \code{Reader}，可以直接傳給只要 \code{Reader} 的 function。框架常用這個方式擴充標準的 interface：Kratos 的 HTTP \code{Context}，定義的第一行就是 \code{context.Context}，後面再加上 HTTP 專用的 method，見\chref{ch:kratos-request}{13}。
+
+struct 也可以 embed 另一個 struct。外層可以直接呼叫內層的 method，看起來像繼承，但不是：內層的 method 裡面再呼叫自己的其他 method 時，永遠呼叫到內層的版本，外層定義的同名 method 不會蓋過去。
+
+% ============================================================
+\blk{實測}
+
+\code{demo/layers} 只用標準函式庫。最後一列查的是 Kratos v2.9.2 的定義。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.9cm}P{4.2cm}L@{}}
+\toprule
+\hd{指令} & \hd{做了什麼} & \hd{結果} \\
+\midrule
+\endhead
+\code*{go run ./demo/layers/cmd} & 依序註冊 alice、al、alice & 見下面的輸出 \\*
+\code*{go test ./demo/layers/biz -v} & 用 \code{fakeRepo} 測試業務規則 & 幾毫秒就跑完，不需要 DB \\*
+在 \code{biz/user.go} 加上對 \code{data} 的 import 之後 build & 製造反方向的 import & \code{import cycle not allowed} \\*
+\code{go doc} 查 Kratos 的 \code{transport/http} 裡的 \code{Context} & 看 v2.9.2 的定義 & 第一行是 \code{context.Context}，後面是 \code{Vars()}、\code{Query()}、\code{Request()}、\code{Result()} 等 method \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+第一列印出來的內容：
+
+\begin{codeout}
+  [data] SELECT ... WHERE name = alice
+  [data] INSERT ... alice → id 1
+註冊 alice 成功，id = 1
+註冊 al 失敗： 名稱太短："al"
+  [data] SELECT ... WHERE name = alice
+註冊 alice 失敗： 名稱已被使用
+\end{codeout}
+
+\textbf{業務規則擋在資料層前面。}註冊 \code{al} 的時候沒有印出任何 \code{[data]} 開頭的行：名稱太短，在 business logic 就被擋下來，沒有碰到資料層。第二次註冊 alice 時查到已經有這個名稱，所以只有 SELECT，沒有 INSERT。
+
+\textbf{印出 \code{[data]} 的是 data 的程式碼，呼叫它的是 biz。}biz 的檔案裡沒有 import data，卻執行到了 data 的 method，因為 \code{main} 把 data 的實作傳了進去。這就是「執行的方向」和「import 的方向」相反。
+
+\textbf{另外確認的三件事。}下面的行為是用另外寫的小程式確認的。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}P{5.6cm}L@{}}
+\toprule
+\hd{確認的事} & \hd{做法} & \hd{結果} \\
+\midrule
+\endhead
+裝著 nil pointer 的 interface & function 回傳一個 \code{*MyErr} 型別的 nil pointer，回傳型別寫 \code{error} & \code{err == nil} 印出 \code{false} \\*
+pointer receiver & method 用 \code{*userRepo} 當 receiver，卻把 \code{userRepo} 的值交給 interface & compile 失敗：\code{userRepo does not implement Repo (method Save has pointer receiver)} \\*
+struct 的 embedding 不是繼承 & 內層有 \code{Name} 和 \code{Hello} 兩個 method，\code{Hello} 會呼叫 \code{Name}。外層重新定義 \code{Name} & 透過外層呼叫 \code{Hello}，裡面用到的還是內層的 \code{Name} \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+% ============================================================
+\blk{常見誤解}
+
+\myth{依賴反轉之後，變成 data 呼叫 biz。}
+     {反過來的只有 import 的方向。執行的時候還是 biz 呼叫 data。}
+
+\myth{要實作一個 interface，必須先宣告。}
+     {不用。有那些 method 就自動符合，compiler 在把它交給 interface 的那一行檢查。}
+
+\myth{\code{type UserUsecase struct} 這一行建立了一個 usecase。}
+     {它只定義形狀。建立是 \code{NewUserUsecase} 做的，而且要等 \code{main} 呼叫它才會發生。}
+
+\myth{struct 屬於哪一層，要寫在型別的名字上，例如 \code*{type biz.User struct}。}
+     {這樣不能 compile。屬於哪一層，由檔案放在哪個 package 決定。}
+
+\myth{一張 table 對應一個 struct，從 API 一路用到 DB。}
+     {和 table 一欄對一欄的是 PO，屬於資料層。business logic 用的 DO 只放業務需要的欄位，API 用的 DTO 是對外承諾的格式。}
+
+\myth{DTO 要跟著 DO 一起改。}
+     {DTO 的資料來自 DO，但形狀是對外的承諾。DO 改了，由 API 層的轉換吸收差異，DTO 不動。}
+
+\myth{資料多一個欄位，要改 interface。}
+     {只改 struct 和資料層的 SQL。\code{Save(u *User)} 傳的是整個 \code{User}，method 的樣子沒有變。}
+
+\myth{interface 應該一次把所有可能用到的 method 都列出來。}
+     {越小越好。每多一個 method，所有的實作和測試用的假實作都要跟著加。}
+
+\myth{function 回傳的 pointer 是 nil，所以 \code{err != nil} 一定是 \code{false}。}
+     {回傳型別是 interface 時，裝著 nil pointer 的 interface 不等於 \code{nil}。沒有錯誤就直接 \code{return nil}。}
+
+\myth{embedding 就是繼承。}
+     {interface 的 embedding 只是把 method 的清單合併。struct 的 embedding 可以直接用內層的 method，但外層沒辦法改寫內層的行為。}
+
+\myth{分層一定比較好。}
+     {分層有固定的成本。很小、很快就會丟掉的程式，直接寫比較划算。}
+
+% ============================================================
+\blk{延伸問答}
+
+\qa{為什麼 interface 定義在使用的一方，不是像 Java 那樣定義在實作的一方？}
+   {因為 Go 的型別不需要宣告自己實作了誰，所以辦得到。好處有兩個：使用的一方只列出自己需要的 method，interface 自然很小；import 的方向是實作指向使用者，核心的程式碼不會被外圍的技術細節拖著走。}
+
+\qa{什麼時候該定義 interface？}
+   {有兩個以上的實作，或是測試時要換掉它的時候。資料層和外部的 service 幾乎都符合第二個條件，所以通常會有 interface。只有一個實作、測試也用不到的地方，直接用具體的型別。}
+
+\qa{標準函式庫的習慣是「參數收 interface，回傳具體的型別」，為什麼這裡的 \code{NewUserRepo} 回傳 interface？}
+   {這是分層專案常見的寫法，有兩個作用：compiler 會在這一行檢查 \code{userRepo} 有沒有把 interface 實作完整；負責組裝的工具可以直接用型別把它和 \code{NewUserUsecase} 的參數對起來。一般的函式庫還是回傳具體的型別比較好，使用的人可以用到型別上所有的 method。}
+
+\qa{測試用的假實作，要手寫還是用工具產生？}
+   {interface 小的時候手寫就夠了，一個 map 加兩三個 method。interface 多、method 多，或是要驗證「某個 method 被呼叫了幾次、帶什麼參數」時，才值得用產生 mock 的工具。}
+
+\qa{加 cache 應該改哪一層？}
+   {資料層。business logic 要的是「給我這個使用者」，資料從 DB 還是 cache 來，它不需要知道。cache 的細節在\chref{ch:redis-cache}{21}。}
+
+\qa{dependency injection 一定要用工具嗎？}
+   {不用。它只是「把需要的東西從外面傳進來」，在 \code{main} 裡手寫那幾行就是了。依賴多到手寫容易漏、順序容易錯的時候，才用工具產生。}
+
+\qa{Go 1.27 加入的 generic method，可以用來實作 interface 嗎？}
+   {不行。interface 的 method 不能有 type parameter，generic method 也不能用來符合 interface。}

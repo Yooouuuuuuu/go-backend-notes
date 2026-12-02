@@ -1,0 +1,455 @@
+\chapter{Kratos：request 的生命週期}
+\label{ch:kratos-request}
+
+\begin{gist}
+一個 HTTP request 進到 Kratos 之後，依序經過 Filter、比對 route、decode、middleware、service、biz、data，再原路回來，最後 encode 成 response。
+
+可以插入自己程式的地方有兩層。Filter 在最外面，拿到的是原始的 HTTP request，只有 HTTP 適用。middleware 在 decode 之後，拿到的是已經解好的物件，HTTP 和 gRPC 共用。兩者都是一層包一層：先註冊的在外面，進去和出來的順序相反。
+
+framework 設定的 timeout 只是替 ctx 加上 deadline。它不會把 handler 停掉。
+\end{gist}
+
+% ============================================================
+\blk{原理}
+
+\section{一個 request 經過的地方}
+
+以 \code*{GET /v1/users/42} 為例：
+
+\begin{enumerate}
+  \item Go 的 HTTP server 接受連線，替這個 request 開一個 goroutine。之後的步驟都在這個 goroutine 裡。
+  \item Kratos 建立 ctx：照設定的 timeout 加上 deadline，並放進這次 request 的資訊（header、path）。
+  \item \textbf{Filter}。這時拿到的還是原始的 HTTP request。
+  \item \textbf{比對 route}，找到對應的 handler。
+  \item \textbf{decode}：把 path 的參數、query、body 解成 proto 定義的 request 物件，並記下這個 request 對應的 operation。
+  \item \textbf{middleware 的前半}，由外到內。任何一層回傳 error，request 就到此為止。
+  \item \textbf{service}：把 request 轉成業務的參數，呼叫 biz。
+  \item \textbf{biz}：執行業務規則，透過 repo 的 interface 要資料。
+  \item \textbf{data}：對 MySQL 或 Redis 送出查詢。等待的時候 goroutine 停下來，由 netpoller 看著連線。
+  \item 原路回來：data、biz、service。service 把業務的物件轉成 response 物件。
+  \item \textbf{middleware 的後半}，由內到外。
+  \item \textbf{encode} 並送出。成功時把 response 物件編成 JSON；失敗時由 ErrorEncoder 把 error 轉成 status code 和內容。
+\end{enumerate}
+
+\begin{figbox}
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  >={Stealth[length=2.2mm,width=1.7mm]},
+  st/.style={draw=accent,line width=0.6pt,rounded corners=2.5pt,fill=white,minimum width=1.6cm,minimum height=0.9cm,align=center,inner sep=2pt},
+  hl/.style={st,fill=accentlight},
+  lab/.style={font=\sffamily\scriptsize,text=muted,inner sep=2pt,align=center},
+]
+\node[hl] (F) at (0,0)     {\textbf{Filter}};
+\node[st] (R) at (2.0,0)   {route};
+\node[st] (D) at (4.0,0)   {decode};
+\node[hl,minimum width=2.2cm] (M) at (6.3,0) {\textbf{middleware}};
+\node[st] (S) at (8.6,0)   {service};
+\node[st] (B) at (10.6,0)  {biz};
+\node[st] (A) at (12.6,0)  {data};
+\foreach \a/\b in {F/R,R/D,D/M,M/S,S/B,B/A} { \draw[->,accent,line width=0.9pt] (\a.east) -- (\b.west); }
+\draw[decorate,decoration={brace,mirror,amplitude=4pt},muted,line width=0.6pt] ($(F.south west)+(0,-0.12)$) -- ($(D.south east)+(0,-0.12)$);
+\node[lab,anchor=north] at (2.0,-0.72) {看得到原始的 HTTP request\\只有 HTTP};
+\draw[decorate,decoration={brace,mirror,amplitude=4pt},muted,line width=0.6pt] ($(M.south west)+(0,-0.12)$) -- ($(A.south east)+(0,-0.12)$);
+\node[lab,anchor=north] at (9.3,-0.72) {只看得到 ctx 和解好的 request 物件\\HTTP 與 gRPC 共用};
+\end{tikzpicture}
+\end{figbox}
+\figcaption[request 經過的地方]{decode 是分界。兩個可以插入程式的地方用底色標出。}
+
+\section{產生的 handler 在做什麼}
+
+從 proto 產生的 HTTP 程式碼裡，每個 rpc 有一個 handler。它做的就是上面的第 5、6、12 步。
+
+\begin{codego}
+func _Greeter_SayHello0_HTTP_Handler(srv GreeterHTTPServer) func(http.Context) error {
+    return func(ctx http.Context) error {
+        var in HelloRequest
+        if err := ctx.BindQuery(&in); err != nil { // 解 query 的參數
+            return err
+        }
+        if err := ctx.BindVars(&in); err != nil { // 解 path 的參數
+            return err
+        }
+        http.SetOperation(ctx, OperationGreeterSayHello) // 記下 operation
+        h := ctx.Middleware(func(ctx context.Context, req any) (any, error) {
+            return srv.SayHello(ctx, req.(*HelloRequest)) // 最裡面：呼叫 service
+        })
+        out, err := h(ctx, &in) // 穿過所有的 middleware
+        if err != nil {
+            return err // 交給 ErrorEncoder
+        }
+        return ctx.Result(200, out.(*HelloReply)) // 編成 response
+    }
+}
+\end{codego}
+
+這裡有兩個 function，一個包著另一個，而且兩個的參數都叫 \code{ctx}：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.2cm}LL@{}}
+\toprule
+ & \hd{外層的 function} & \hd{內層的 function} \\
+\midrule
+\endhead
+角色 & HTTP 的 handler，不是 middleware & 相當於 service 的 method \\*
+\code{ctx} 的型別 & Kratos 的 HTTP \code{Context}，是擴充的版本 & 標準的 \code{context.Context} \\*
+知不知道 HTTP & 知道，可以讀 path、寫 response & 不知道，只收參數、回傳結果 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\code{ctx.Middleware(...)} 做的事是：給它一個 function，拿回一個同樣形狀、外面包好了所有 middleware 的 function。這一行只是包裝，還沒有執行；下一行的 \code{h(ctx, &in)} 才真的跑。建立 server 時寫的 \code{http.Middleware(A, B, C)} 只是把它們存起來，真正接上去是在每個 handler 的這一行。所以 \code{h} 不是其中一層，而是「所有的 middleware 加上內層的 function」包好的整包。
+
+這也說明了 middleware 為什麼看不到原始的 body：它在 decode 之後才執行，拿到的 \code{req} 已經是解好的物件。
+
+operation 的格式是「斜線、package、點、service、斜線、rpc」，例如 \code{/helloworld.v1.Greeter/SayHello}。HTTP 和 gRPC 用的是同一個名字，所以用 operation 寫的規則，兩邊都適用。
+
+\section{middleware 就是一個 function}
+
+整個機制只有兩個型別：
+
+\begin{codego}
+// Handler：處理一個 request，回傳結果或 error
+type Handler func(ctx context.Context, req interface{}) (interface{}, error)
+
+// Middleware：拿到下一層的 Handler，回傳一個包過的 Handler
+type Middleware func(Handler) Handler
+\end{codego}
+
+自己寫一個計時的 middleware：
+
+\begin{codego}
+func Timing() middleware.Middleware {
+    return func(next middleware.Handler) middleware.Handler {
+        return func(ctx context.Context, req interface{}) (interface{}, error) {
+            start := time.Now()                    // 前半：進到下一層之前
+            reply, err := next(ctx, req)           // 呼叫下一層
+            fmt.Println("耗時", time.Since(start)) // 後半：下一層回來之後
+            return reply, err
+        }
+    }
+}
+\end{codego}
+
+三層的 function 拆開來看：最外面用來接收設定的參數，中間那層接收「下一層是誰」，最裡面才是每個 request 實際執行的程式碼。
+
+\begin{tbl}[middleware 的四種用途]
+\begin{xltabular}{\linewidth}{@{}P{1.6cm}P{6.6cm}L@{}}
+\toprule
+\hd{用途} & \hd{做什麼} & \hd{例子} \\
+\midrule
+\endhead
+放資料 & 呼叫 \code{next} 之前，往 ctx 放東西，讓後面的層拿得到 & tracing、metadata、認證之後放進使用者的 ID \\*
+擋下 & 不呼叫 \code{next}，直接回傳 error & 認證、rate limit、參數檢查 \\*
+記錄 & 呼叫 \code{next} 的前後各做一點事 & log、metrics \\*
+接住 panic & 用 \code{defer} 加 \code{recover} & recovery \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+在建立 server 的地方註冊一次，所有的 API 都會套用，service 的 method 不知道自己被包住了。正常的做法是分開寫、每個只做一件事，一個 server 通常掛 4 到 8 個。每多一層只是多一次 function call，效能不是把它們合併的理由。
+
+\section{執行的順序}
+
+註冊時排在前面的在外層：
+
+\begin{codego}
+http.Middleware(A(), B(), C())
+\end{codego}
+
+request 進來的順序是：A 的前半、B 的前半、C 的前半、service、C 的後半、B 的後半、A 的後半。Filter 比所有的 middleware 都更外面。
+
+中間有一層擋下 request 的時候，它裡面的層完全不會執行；但它外面的層仍然會執行後半，而且看得到那個 error。所以 log 要放在認證的外面：被擋下的 request 也要留下紀錄。
+
+\begin{tbl}[常見的排法]
+\begin{xltabular}{\linewidth}{@{}P{0.8cm}P{3.6cm}L@{}}
+\toprule
+\hd{順序} & \hd{middleware} & \hd{為什麼放這裡} \\
+\midrule
+\endhead
+1 & recovery & 最外面，才接得住後面每一層的 panic \\*
+2 & tracing & 建立追蹤的資訊，後面的 log 才帶得上 trace ID \\
+3 & logging & 記錄每個 request，包括被後面擋下的 \\
+4 & metadata & 取出上游傳來的資料 \\
+5 & rate limit & 過載時盡早拒絕，不要浪費資源做認證和檢查 \\
+6 & 認證 & 確認身分 \\*
+7 & validate & 檢查參數，最靠近 service \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{內建的 middleware}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.0cm}L@{}}
+\toprule
+\hd{middleware} & \hd{作用} \\
+\midrule
+\endhead
+recovery & 把 panic 轉成錯誤的 response。一個 request 的 panic 不會讓整個 service 結束 \\*
+logging & 記錄 operation、參數、錯誤代碼、花的時間 \\
+tracing & 分散式追蹤，把一個 request 經過好幾個 service 的路徑串起來 \\
+metrics & 輸出 request 的數量和延遲的分布 \\
+validate & 照 proto 裡寫的規則檢查 request 的參數 \\
+ratelimit & server 這一邊的 rate limit。預設的算法依 CPU 的負載和進行中的 request 數決定要不要拒絕，拒絕時回 429 \\
+circuitbreaker & client 這一邊的 circuit breaker。下游的錯誤比例太高時，暫時不呼叫，直接回 error \\
+jwt & 驗證 JWT，把解出來的內容放進 ctx \\
+metadata & 在 service 之間傳遞附加的資料 \\*
+selector & 讓某個 middleware 只套用在一部分的 operation \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+ratelimit 用在 server，保護的是自己。circuitbreaker 用在 client，一方面不讓自己被慢的下游拖垮，一方面讓下游有機會恢復。
+
+\section{selector：只套用在一部分的 API}
+
+登入的 API 不能要求先登入。selector 用 operation 決定某個 middleware 要不要套用：
+
+\begin{codego}
+selector.Server(
+    auth(), // 被包住的 middleware
+).Match(func(ctx context.Context, operation string) bool {
+    return operation != "/user.v1.UserService/Login" // true 表示要套用
+}).Build()
+\end{codego}
+
+判斷的依據是 operation，不是 URL，所以同一條規則對 HTTP 和 gRPC 都有效；之後改了 path，規則也不用動。
+
+容易寫反的地方：\code{Match} 回傳 \code{true} 是「要套用」。所以不需要認證的 operation 要回傳 \code{false}。這種寫法是預設全部保護、列出例外；新增 API 忘了設定時，結果是它被保護了。
+
+\section{Filter 和 middleware 的差別}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.0cm}LL@{}}
+\toprule
+ & \hd{Filter} & \hd{middleware} \\
+\midrule
+\endhead
+屬於哪一層 & Go 標準的 \code{net/http} & Kratos 自己的抽象 \\*
+型別 & \code*{func(http.Handler) http.Handler} & \code*{func(Handler) Handler} \\
+拿到什麼 & 原始的 \code{*http.Request}，可以讀原始的 body & 已經解好的 request 物件 \\
+什麼時候執行 & 比對 route 和 decode 之前 & decode 之後 \\
+gRPC 適用嗎 & 不適用，只有 HTTP & 適用，兩種協定共用 \\
+打到不存在的 path & 會經過 & 不會經過 \\*
+常見的用途 & request id、CORS、驗簽、限制 body 的大小 & 認證、log、參數檢查、rate limit \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+判斷的原則：需要碰到原始的 HTTP 才用 Filter，其他的都用 middleware。
+
+\section{和一般 framework 的 middleware 比較}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{6.6cm}L@{}}
+\toprule
+\hd{Kratos} & \hd{一般的 HTTP framework} \\
+\midrule
+\endhead
+HTTP 與 gRPC 共用同一個 middleware & 只能用在 HTTP \\*
+拿到的是解好的 request 物件 & 拿到原始的 HTTP request \\
+用 operation 決定套用的範圍 & 用 URL 的 path \\
+request 的資訊從 ctx 拿 & 直接從 request 物件拿 \\*
+server 和 client 兩邊都有 & 通常只有 server \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+背後是同一個想法：在進到 middleware 之前，就把 HTTP 和 gRPC 的差異抹平。
+
+這個設計有一個代價。middleware 排在 decode 之後，所以被認證或 rate limit 擋下的 request，也已經付了 decode 的成本。越早擋越好的檢查，實務上會往前放到 Filter 或 API Gateway。
+
+從 ctx 拿 request 資訊的寫法：
+
+\begin{codego}
+if tr, ok := transport.FromServerContext(ctx); ok {
+    token := tr.RequestHeader().Get("Authorization") // 讀 request 的 header
+    tr.ReplyHeader().Set("Retry-After", "10")        // 寫 response 的 header
+}
+\end{codego}
+
+\section{middleware 需要 business logic 的時候}
+
+middleware 不自己寫規則，而是呼叫 biz。做法和\chref{ch:interface}{4}相同：middleware 定義它需要的 interface，建立的時候從外面傳進來。
+
+\begin{codego}
+type TokenChecker interface {
+    Check(ctx context.Context, token string) (userID int64, err error)
+}
+
+func Auth(checker TokenChecker) middleware.Middleware {
+    return func(next middleware.Handler) middleware.Handler {
+        return func(ctx context.Context, req interface{}) (interface{}, error) {
+            tr, _ := transport.FromServerContext(ctx)
+            userID, err := checker.Check(ctx, tr.RequestHeader().Get("Authorization"))
+            if err != nil {
+                return nil, err // 擋下
+            }
+            return next(auth.NewContext(ctx, userID), req) // 把身分放進 ctx
+        }
+    }
+}
+\end{codego}
+
+middleware 負責流程：從哪裡拿 token、失敗時擋下、成功時放進 ctx。biz 負責規則：怎樣算有效、要查哪些資料。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{5.4cm}LP{3.4cm}@{}}
+\toprule
+\hd{情況} & \hd{例子} & \hd{放在哪裡} \\
+\midrule
+\endhead
+每個 API 都一樣，只需要 request 外圍的資訊 & token 是不是有效、這個角色能不能呼叫這個 operation & middleware 呼叫 biz \\*
+只需要取出資訊，判斷留給後面 & 取出使用者的 ID、tenant & middleware 只放資料 \\*
+要看 request 的內容或業務的資料才能判斷 & 這筆訂單是不是他的、額度夠不夠 & 不放 middleware，寫在 biz 的 method 裡 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+判斷的方式：不知道這個 API 在做什麼，能不能做出判斷？能的話可以放 middleware。常見的切法是 middleware 負責「你是誰、能不能進來」，biz 負責「你能不能對這個東西做這件事」。middleware 每個 request 都會跑，所以裡面的檢查如果每次都查 DB，等於每個 API 都多一次查詢，通常會搭配 cache 或是不需要查詢的 token。
+
+\section{timeout 的設定}
+
+\begin{codego}
+srv := khttp.NewServer(
+    khttp.Address(":8000"),
+    khttp.Timeout(time.Second), // 每個 request 的 ctx，deadline 是 1 秒之後
+)
+\end{codego}
+
+這個設定做的事，是在第 2 步替 ctx 加上 deadline。之後的行為就是\chref{ch:context}{3}說的：時間到了只會關閉 \code{ctx.Done()}，要有人在等待的時候看著它才有效。handler 不會被停掉，Kratos 也不會自己送出 timeout 的 response。
+
+handler 自己發現 ctx 結束、回傳 \code{ctx.Err()} 的時候，這個 error 是普通的 Go error，預設會變成 500。要讓它變成 504，在 ErrorEncoder 處理（\chref{ch:kratos-errors}{14}）。
+
+\section{擴充的 Context 與標準的 Context}
+
+Kratos 的 HTTP handler 拿到的 \code{Context} 是一個 interface，定義的第一行就是 \code{context.Context}，後面加上 HTTP 專用的 method。這是\chref{ch:interface}{4}說的 embedding：標準的四個 method 全部包含在內。
+
+所以它有兩種身分。在外層的 handler 裡，用 \code{ctx.Vars()}、\code{ctx.Result()} 處理 HTTP。傳進 middleware 之後，參數的型別寫的是 \code{context.Context}，裡面只看得到標準的四個 method。service、biz、data 一律用標準的版本，否則 biz 就被綁在 HTTP 上，gRPC 和 unit test 都沒辦法呼叫它。
+
+% ============================================================
+\blk{實測}
+
+程式在 \code{kratos/} 底下，每個都是單一檔案，手寫了原本由 proto 產生的那段 handler，所以看得到每一步。版本是 Kratos v2.9.2。
+
+\begin{tbl}[四個實驗]
+\begin{xltabular}{\linewidth}{@{}P{3.3cm}P{5.0cm}L@{}}
+\toprule
+\hd{程式} & \hd{做了什麼} & \hd{結果} \\
+\midrule
+\endhead
+\code{kratos/01-hello} & 最小的 HTTP service，一個 route & \code*{/hello/kratos} 回 200 的 JSON。不存在的 path 回 404，內容是純文字的 \code*{404 page not found} \\*
+\code{kratos/02-onion} & 一個 Filter，加上四個 middleware：A、B、gate、C。gate 遇到特定的名字就擋下 & 見下面的輸出 \\*
+\code{kratos/04-timeout} & server 的 timeout 是 1 秒，兩個 handler 都要 3 秒 & 兩個 handler 看到的 ctx 都還剩 1 秒。不看 ctx 的跑了 3.001 秒，回 200；看 ctx 的在 1.001 秒結束，回 500 \\*
+\code{kratos/05-selector} & 認證的 middleware 用 selector 排除登入 & 不帶 token 打 \code{/login} 回 200；不帶 token 打 \code{/profile} 回 401 \code{UNAUTHORIZED}；帶 token 回 200 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\code{kratos/02-onion} 正常的 request，server 印出的順序：
+
+\begin{codeout}
+Filter 前半： GET /hello/kratos
+   A 前半
+   B 前半
+   C 前半
+      業務方法執行
+   C 後半，err = <nil>
+   B 後半，err = <nil>
+   A 後半，err = <nil>
+Filter 後半
+\end{codeout}
+
+被 gate 擋下的 request：
+
+\begin{codeout}
+Filter 前半： GET /hello/blocked
+   A 前半
+   B 前半
+   gate 擋下，不往內走
+   B 後半，err = error: code = 403 reason = BLOCKED ...
+   A 後半，err = error: code = 403 reason = BLOCKED ...
+Filter 後半
+\end{codeout}
+
+\textbf{先註冊的在外層，Filter 比所有的 middleware 都外面。}進去是 A、B、C，出來是 C、B、A。
+
+\textbf{被擋下的 request，外面的層還是看得到。}gate 擋下之後，C 和 service 完全沒有執行；A 和 B 仍然執行了後半，而且拿到了那個 error。
+
+\textbf{不存在的 path 不會經過 middleware。}\code{kratos/01-hello} 的 404 是純文字，不是 Kratos 的錯誤格式，因為它在比對 route 的時候就結束了，沒有進到 middleware 和 ErrorEncoder。
+
+\textbf{timeout 沒有停掉任何東西。}兩個 handler 拿到的 ctx 完全一樣，唯一的差別是等待的時候有沒有看它。
+
+\textbf{selector 的規則裡沒有 URL。}前兩個 request 同樣沒有帶 token，一個通過、一個被擋，差別只在 operation。
+
+另外用 \code*{go doc} 看了 v2.9.2 的 HTTP \code{Context}：定義的第一行是 \code{context.Context}，後面是 \code{Vars()}、\code{Query()}、\code{Request()}、\code{Middleware()}、\code{Result()} 等 method。
+
+\code{kratos/03-errors} 故意讓 handler panic，recovery 印出的 stack 由下往上讀，就是這一章的那幾步：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{6.6cm}L@{}}
+\toprule
+\hd{stack 裡的那一行（由下往上）} & \hd{對應} \\
+\midrule
+\endhead
+\code{net/http.(*Server).Serve} 建立的 goroutine & 第 1 步：替這個 request 開一個 goroutine \\*
+\code{gorilla/mux.(*Router).ServeHTTP} & 第 4 步：比對 route。Kratos 用的是 gorilla/mux \\
+Kratos 的 \code{(*Server).filter} & 第 3 步：Filter \\
+\code{main.main.func1} & 外層的 handler \\
+\code{recovery.Recovery} 裡的 function & middleware \\
+\code{main.main.func1.1} & 內層的 function \\*
+\code{main.getUser} & 業務的 function，panic 發生的地方 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+% ============================================================
+\blk{常見誤解}
+
+\myth{Filter 和 middleware 是同一個東西的兩個名字。}
+     {Filter 是 \code{net/http} 層的，拿到原始的 request，只有 HTTP。middleware 在 decode 之後，拿到解好的物件，HTTP 和 gRPC 共用。}
+
+\myth{middleware 裡可以讀到原始的 body。}
+     {它在 decode 之後才執行。需要原始 body 的檢查，例如驗簽，要放在 Filter。}
+
+\myth{HTTP 的 \code{Context} 是 middleware 的其中一層。}
+     {它是被傳進每一層的物件，不是一層。最外面的是 handler 這個 function，它不是 middleware。}
+
+\myth{被前面的 middleware 擋下的 request，後面的 log 記不到。}
+     {要看 log 排在哪裡。排在外層的話，它的後半仍然會執行，而且拿得到 error。}
+
+\myth{selector 的 \code{Match} 回傳 \code{true} 表示「放行、不用檢查」。}
+     {\code{true} 是「要套用這個 middleware」。不需要檢查的 operation 要回傳 \code{false}。}
+
+\myth{設定了 timeout，Kratos 會在時間到的時候回 504。}
+     {它只替 ctx 加上 deadline。實測不看 ctx 的 handler 跑了 3 秒還回 200；看 ctx 的回的是 500，不是 504。}
+
+\myth{把好幾個 middleware 合併成一個，效能比較好。}
+     {每多一層只是多一次 function call。合併之後，就不能個別排序、個別用 selector 開關。}
+
+\myth{任何 request 都會經過 middleware。}
+     {打到不存在的 path 時，在比對 route 就結束了。實測 404 是純文字，不是統一的格式。會經過的是 Filter。}
+
+\myth{service、biz 的參數可以用 Kratos 的 HTTP \code{Context}，比較方便。}
+     {那樣 business logic 就被綁在 HTTP 上。往下傳的一律是標準的 \code{context.Context}。}
+
+% ============================================================
+\blk{延伸問答}
+
+\qa{為什麼 log 要放在認證的外面？}
+   {因為被認證擋下的 request 也需要紀錄，那往往是最需要看的。log 在外層的話，它的後半會看到裡面回傳的 error。}
+
+\qa{rate limit 應該放在認證的前面還是後面？}
+   {保護自己不被壓垮的那一種放前面，過載時不需要知道對方是誰。按接入方計算額度的那一種放後面，因為要先知道是誰（\chref{ch:idem}{8}）。兩種可以同時存在。}
+
+\qa{middleware 要拿 HTTP 的 header，怎麼拿？}
+   {用 \code{transport.FromServerContext(ctx)} 從 ctx 取出這次 request 的資訊，再讀 header。這樣寫的 middleware 不知道底下是 HTTP 還是 gRPC，兩邊都能用。}
+
+\qa{同一個檢查，放在 Filter 和放在 middleware 差在哪裡？}
+   {Filter 比較早：decode 之前就擋下，不存在的 path 也會檢查，而且拿得到原始的 body。代價是只有 HTTP 適用，也不能用 operation 來決定範圍，只能自己比對 path。}
+
+\qa{為什麼 middleware 用 operation 而不用 URL 來決定範圍？}
+   {gRPC 沒有 URL，但兩種協定都有 operation。用 operation 寫一次，兩邊都生效；之後改 path 也不用改規則。}
+
+\qa{recovery 接住 panic 之後，那個 request 會怎樣？}
+   {它拿到一個 500 的錯誤，service 繼續處理其他的 request。panic 的內容和 stack 只寫進 log，不會回給呼叫者（\chref{ch:kratos-errors}{14}）。沒有 recovery 的話，一個 request 的 panic 會讓整個程式結束。}

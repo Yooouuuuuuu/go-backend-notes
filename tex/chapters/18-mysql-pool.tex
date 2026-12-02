@@ -1,0 +1,405 @@
+\chapter{MySQL 的連線}
+\label{ch:mysql-pool}
+
+\begin{gist}
+Go 用標準函式庫的 \code{database/sql} 連 MySQL。\code{*sql.DB} 不是一條連線，而是一個 connection pool，整個 service 共用一個。每次查詢從 pool 拿一條連線，用完還回去；沒有空的連線時，查詢就排隊。
+
+pool 的上限同時決定兩件事：這個 service 對 DB 造成多少壓力，以及它同時能做幾個查詢。所以 throughput 由這個上限決定，不是由 goroutine 的數量決定。排隊的 goroutine 只是停下來等，不占 thread。
+
+每個查詢都要用帶 ctx 的 method。ctx 管兩段等待：等 pool 給連線，以及等 MySQL 回應。但它保護的是 service 自己；deadline 到了之後，MySQL 那邊的查詢還會繼續跑完。
+\end{gist}
+
+% ============================================================
+\blk{原理}
+
+\section{\code{*sql.DB} 是一個 connection pool}
+
+\begin{codego}
+import (
+    "database/sql"
+
+    _ "github.com/go-sql-driver/mysql" // 只為了註冊 driver
+)
+
+db, err := sql.Open("mysql", "root:lab@tcp(127.0.0.1:3306)/lab?parseTime=true")
+\end{codego}
+
+\code{database/sql} 定義了一套和 DB 種類無關的介面，實際和 MySQL 溝通的是 driver。driver 用空白的 import 載入，它在自己的 \code{init} 裡把自己註冊進去。
+
+\code{sql.Open} 不會真的連線，它只是建立 pool。第一次查詢的時候才會建立第一條連線。要在啟動時確認連得上，就呼叫 \code{db.PingContext(ctx)}。
+
+每次查詢的流程是：從 pool 拿一條連線、送出 SQL、等回應、把連線還回去。pool 裡沒有空的連線時，還沒到上限就開一條新的，到了上限就排隊等別人歸還。
+
+\begin{figbox}
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  >={Stealth[length=2.2mm,width=1.7mm]},
+  bx/.style={draw=accent,line width=0.6pt,rounded corners=2.5pt,fill=white,minimum width=3.2cm,minimum height=1.1cm,align=center,inner sep=2pt},
+  hl/.style={bx,fill=accentlight},
+  lab/.style={font=\sffamily\scriptsize,text=muted,inner sep=2pt,align=center},
+]
+\node[bx] (G) at (0,0)    {\textbf{200 個 request}\\{\scriptsize 各自的 goroutine}};
+\node[hl] (P) at (4.6,0)  {\textbf{connection pool}\\{\scriptsize 上限 5}};
+\node[bx] (M) at (9.2,0)  {\textbf{MySQL}\\{\scriptsize 同時 5 個查詢}};
+\draw[->,accent,line width=0.9pt] (G.east) -- (P.west);
+\draw[->,accent,line width=0.9pt] (P.east) -- (M.west);
+\node[lab,anchor=north] at (0,-0.65) {5 個拿到連線\\195 個排隊};
+\node[lab,anchor=north] at (4.6,-0.65) {等連線：等 channel\\不占 thread};
+\node[lab,anchor=north] at (9.2,-0.65) {等回應：等網路\\不占 thread};
+\end{tikzpicture}
+\end{figbox}
+\figcaption[connection pool 與同時的查詢數]{pool 的上限是閘門。goroutine 再多，同時進到 MySQL 的就是這麼多。}
+
+\section{三個參數}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.4cm}P{4.2cm}L@{}}
+\toprule
+\hd{參數} & \hd{意思} & \hd{沒有設會怎樣} \\
+\midrule
+\endhead
+\code{SetMaxOpenConns(n)} & 最多同時開幾條連線 & 預設沒有上限。流量一大，就超過 MySQL 的 \code{max_connections} \\*
+\code{SetMaxIdleConns(n)} & 閒置時最多保留幾條 & 預設是 2。流量起伏時，連線會不斷關掉又重開 \\*
+\code{SetConnMaxLifetime(d)} & 一條連線最多用多久就換新的 & 預設不會過期。可能用到已經被 MySQL 或中間的防火牆單方面關掉的連線 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+第一個最重要。設定的時候要算全部的 instance：service 有 10 個 instance、每個上限 50，對 MySQL 就是最多 500 條連線。MySQL 的 \code{max_connections} 預設是 151。
+
+\code{db.Stats()} 可以讀出 pool 當下的狀態：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}L@{}}
+\toprule
+\hd{欄位} & \hd{意思} \\
+\midrule
+\endhead
+\code{OpenConnections} & 現在開著幾條 \\*
+\code{InUse} & 正在被查詢使用的 \\
+\code{Idle} & 閒置的 \\
+\code{WaitCount} & 累計有幾次拿不到連線、需要排隊 \\*
+\code{WaitDuration} & 累計排隊了多久 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\code{WaitCount} 持續上升，表示 pool 太小，或是查詢太慢。正式的環境會把這幾個數字放進監控。
+
+\section{pool 的上限決定 throughput}
+
+每個查詢要占用一條連線一段時間，所以：
+
+\begin{codeout}
+每秒能完成的查詢數 ≈ pool 的上限 ÷ 一次查詢花的時間
+\end{codeout}
+
+上限是 5、每個查詢 0.1 秒，每秒最多就是 50 個，不論外面有多少 request 在等。這也可以倒過來用：需要每秒 500 個查詢、每個 20 ms，至少要 10 條連線。
+
+上限太小和太大各有問題：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.6cm}LL@{}}
+\toprule
+ & \hd{上限太小} & \hd{上限太大} \\
+\midrule
+\endhead
+現象 & request 花很多時間排隊，延遲變長 & 連線數超過 MySQL 的上限，查詢直接失敗 \\*
+從哪裡看得出來 & \code{WaitCount} 一直增加。MySQL 那邊反而很閒 & MySQL 回 \code*{Error 1040: Too many connections} \\*
+就算沒有超過上限 & — & 同時執行的查詢太多，每一個都變慢 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+沒有固定的答案。上界是 MySQL 的 \code{max_connections} 除以 instance 的數量，再留一些餘裕；下界用上面的算式估。之後看 \code{WaitCount} 調整。
+
+pool 滿了，常常不是因為它太小，而是有很慢的查詢，或是有地方沒有傳 ctx，連線被占著不還。
+
+\section{帶 ctx 的 method}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{5.6cm}P{4.2cm}L@{}}
+\toprule
+\hd{帶 ctx} & \hd{不帶 ctx} & \hd{用途} \\
+\midrule
+\endhead
+\code{QueryRowContext(ctx, ...)} & \code{QueryRow(...)} & 查一筆 \\*
+\code{QueryContext(ctx, ...)} & \code{Query(...)} & 查多筆 \\*
+\code{ExecContext(ctx, ...)} & \code{Exec(...)} & 新增、修改、刪除 \\*
+\code{BeginTx(ctx, opts)} & \code{Begin()} & 開始 transaction \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+處理 request 的程式一律用左邊。ctx 在這裡管兩段等待：等 pool 給連線，以及等 MySQL 回應。用了右邊，這兩段都不受 deadline 控制；而且 compiler 不會提醒，因為右邊的 method 完全合法。
+
+查多筆的時候，拿到的 \code{rows} 用完一定要 \code{Close}，通常寫成 \code*{defer rows.Close()}。沒有關的話，這條連線不會還給 pool。
+
+\section{deadline 到了，MySQL 那邊會怎樣}
+
+ctx 的 deadline 到了，driver 會放棄等待，回傳 error，並且把這條連線關掉。goroutine 和 pool 的名額馬上釋放出來。
+
+MySQL 那邊的查詢不會跟著停，它會繼續跑完。連線被關掉這件事，MySQL 要等到查詢結束、想把結果送回來的時候才會發現。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}LL@{}}
+\toprule
+ & \hd{有傳 ctx} & \hd{沒有傳 ctx} \\
+\midrule
+\endhead
+呼叫者等多久 & 到 deadline 為止 & 到查詢結束為止，中間還要加上排隊 \\*
+goroutine 和 pool 的名額 & deadline 到了就釋放 & 占用到查詢結束 \\*
+MySQL 那邊 & 查詢繼續跑完；連線數可能短暫超過 pool 的上限 & 連線數不會超過 pool 的上限 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+有傳 ctx 仍然是對的，它保住了 service 的回應能力。但是只靠它還不夠。DB 變慢的時候，可能發生這樣的過程：大量的 request timeout，程式丟掉連線、開新的、送出新的查詢，舊的查詢還在 MySQL 裡面跑，於是 MySQL 的連線數和負載不減反增，最後撞到 \code{max_connections}。
+
+所以還要搭配 DB 這一邊的限制：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.6cm}L@{}}
+\toprule
+\hd{做法} & \hd{說明} \\
+\midrule
+\endhead
+\code{max_execution_time} & MySQL 的設定，\code{SELECT} 執行超過這個時間就由 MySQL 自己中止。可以設成全域的，也可以寫在單一查詢的 hint 裡 \\*
+slow query log & 記下超過門檻的查詢，才知道是哪一個慢（\chref{ch:mysql-query}{20}） \\*
+上游的 rate limit 和 circuit breaker & DB 已經慢的時候，不要再送更多的查詢進來 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{goroutine 在哪裡等}
+
+一個查 DB 的 request，goroutine 會停在兩個地方。兩種都是\chref{ch:blocking}{2}說的「只有 goroutine 停下來」。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.4cm}P{4.6cm}L@{}}
+\toprule
+\hd{等什麼} & \hd{底層是什麼} & \hd{thread} \\
+\midrule
+\endhead
+pool 沒有空的連線 & \code{database/sql} 內部的 channel & 不占用 \\*
+MySQL 還沒有回應 & 網路，由 netpoller 看著 & 不占用 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+所以有上萬個 request 在等 DB 的時候，goroutine 會很多，thread 不會跟著增加。
+
+goroutine 的數量可以估算：
+
+\begin{codeout}
+goroutine ≈ 基準 + 進行中的 request × 2 + DB 的連線數
+\end{codeout}
+
+每個進行中的 request 有兩個 goroutine：一個執行 handler，另一個是 Go 的 HTTP server 用來看著這條連線的，client 斷線時 ctx 會被取消靠的就是它。每一條 DB 的連線也有一個 goroutine，是 driver 開的，連線閒置的時候也在。
+
+判斷有沒有 goroutine leak，要看 request 結束之後，數量有沒有回到「基準加上連線數」。不是看絕對的數字，也不是回到啟動時的數字。
+
+\section{參數化的查詢}
+
+\begin{codego}
+// 對：值另外傳
+db.QueryRowContext(ctx, "SELECT id, name FROM users WHERE id = ?", id)
+
+// 錯：把輸入接進 SQL 的字串，SQL injection
+db.QueryRowContext(ctx, "SELECT id, name FROM users WHERE name = '"+name+"'")
+\end{codego}
+
+\code{?} 是值的位置。值另外交給 driver，不會變成 SQL 的一部分，使用者輸入什麼都只是資料。
+
+table 的名字、排序的欄位這類位置不能用 \code{?}。這些地方用白名單：把允許的值列出來，輸入只用來從裡面選，不直接接進 SQL。
+
+\section{錯誤的轉換}
+
+DB 的 error 要在 data 層轉成業務的 error，細節在\chref{ch:kratos-errors}{14}。常用的三個：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}P{6.6cm}L@{}}
+\toprule
+\hd{情況} & \hd{怎麼判斷} & \hd{轉成} \\
+\midrule
+\endhead
+查不到資料 & \code{errors.Is(err, sql.ErrNoRows)} & 404 \\*
+違反 unique index & \code{*mysql.MySQLError}，\code{Number} 是 1062 & 409 \\*
+連線數滿了 & \code{*mysql.MySQLError}，\code{Number} 是 1040 & 503 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{ORM 在哪一層}
+
+GORM、ent 這些 ORM 在 \code{database/sql} 的上面，替你產生 SQL、把結果填進 struct。pool 還是同一個，這一章的每一個結論都不變。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.4cm}LL@{}}
+\toprule
+ & \hd{GORM} & \hd{ent} \\
+\midrule
+\endhead
+用法 & 用 struct 和 tag 描述 table，執行時用 reflection & 用 Go 的程式碼描述 schema，再產生有型別的查詢程式碼 \\*
+ctx & 要自己寫 \code{db.WithContext(ctx)}，可以漏掉 & 每個 method 都要求 ctx，不會漏 \\*
+要注意的 & 產生的 SQL 要打開 log 看過；零值的欄位在更新時可能被略過 & 改 schema 之後要重新產生程式碼 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+ORM 省下的是重複的 CRUD。複雜的查詢、需要指定 index 的查詢，常常還是直接寫 SQL 比較清楚，兩種可以並用。
+
+% ============================================================
+\blk{實測}
+
+環境是 20 個 logical CPU、Go 1.27.3、MySQL 8.4（Docker），HTTP server 是 Kratos v2.9.2。程式在 \code{store/} 底下，每個程式每秒印出 goroutine 的數量、thread 的數量，以及 \code{db.Stats()}。壓力測試用 \code{store/load}。沒有 request 的時候，goroutine 是 9 個，thread 是 10 個。
+
+\begin{tbl}[\code{store/01-crud}：基本的新增與查詢]
+\begin{xltabular}{\linewidth}{@{}P{5.6cm}L@{}}
+\toprule
+\hd{做了什麼} & \hd{結果} \\
+\midrule
+\endhead
+新增 \code{alice} & 200，\code{id} 是 1 \\*
+再新增一次 \code{alice} & 409 \code{NAME_TAKEN}。data 層把 MySQL 的 1062 轉成了業務的 error \\
+新增 \code{al} & 400 \code{NAME_TOO_SHORT}。這是 biz 的規則，沒有碰到 DB \\
+查 ID 999 & 404 \code{USER_NOT_FOUND} \\
+名稱是 \code*{x'); DROP TABLE users;--} & 新增成功，這串字被原樣存成名稱。table 還在 \\
+停掉 MySQL 之後查詢 & 500，\code{reason} 是空的，\code{message} 是 \code*{dial tcp 127.0.0.1:3306: connect: connection refused} \\*
+重新啟動 MySQL 之後查詢 & 正常。程式沒有重啟，pool 自己重新建立了連線 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{參數化的查詢擋住了 SQL injection。}輸入裡的引號和 \code{DROP TABLE} 只是資料。
+
+\textbf{pool 會自己恢復。}MySQL 重啟之後，不需要重啟 service。
+
+\code{store/02-pool} 的每個 request 執行一個固定花 0.1 秒的查詢。用 200 個同時的連線送出 600 個 request，只改 pool 的上限。
+
+\begin{tbl}[\code{store/02-pool}：pool 的上限與 throughput]
+\begin{xltabular}{\linewidth}{@{}P{4.6cm}LLL@{}}
+\toprule
+ & \hd{上限 5} & \hd{上限 50} & \hd{上限 300} \\
+\midrule
+\endhead
+\code{InUse} & 停在 5 & 停在 50 & — \\*
+\code{WaitCount} & 595 & 550 & 0 \\
+\code{WaitDuration} & 32 分 22 秒 & 2 分 30 秒 & 0 \\
+平均每個 request 排隊 & 約 3.3 秒 & 約 0.27 秒 & — \\
+全部完成的時間 & 約 12 秒 & 1 到 2 秒 & — \\
+goroutine（進行中） & 413 & 458 & — \\
+thread（進行中） & 20 & 26 & 27 \\
+goroutine（結束後） & 13 & 58 & 160 \\*
+連線數（結束後） & 5 & 50 & 152 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{throughput 等於上限除以查詢的時間。}上限是 5 的時候，\code{WaitCount} 每秒剛好增加 50，也就是 5 除以 0.1 秒。600 個 request 花了 12 秒。
+
+\textbf{上限 5 的時候，時間幾乎都花在排隊。}查詢本身只要 0.1 秒，平均卻排了 3.3 秒。這種慢在 MySQL 那邊看不出來，它同時只有 5 個查詢。
+
+\textbf{goroutine 很多，thread 很少。}goroutine 從 9 變成 413，thread 只從 10 變成 20。估算的數字是 414：9 加上 200 個 request 乘以 2，再加上 5 條連線。
+
+\textbf{結束之後，goroutine 回到基準加上連線數。}三輪分別是 13、58、160，各比「9 加上連線數」少 1。
+
+\textbf{上限 300 撞到了 MySQL 的上限。}程式想開 200 條連線，MySQL 開到 152 條就拒絕了：\code{max_connections} 的 151，加上保留給管理者的 1 條。被拒絕的 request 得到 500，內容是 \code*{Error 1040: Too many connections}。
+
+\code{store/03-timeout} 的 server timeout 是 1 秒，查詢要 3 秒，pool 的上限是 5，一次送 20 個 request。兩個 path 執行同一個 SQL，差別只在有沒有把 ctx 傳給查詢。
+
+\begin{tbl}[\code{store/03-timeout}：有沒有傳 ctx]
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}LL@{}}
+\toprule
+ & \hd{有傳 ctx} & \hd{沒有傳 ctx} \\
+\midrule
+\endhead
+全部完成的時間 & 1.002 秒 & 12.003 秒 \\*
+status code & 20 個 500，\code*{context deadline exceeded} & 20 個 200 \\
+p50 & 1.002 秒 & 6.002 秒 \\
+最慢的 & 1.002 秒 & 12.003 秒 \\*
+排隊 & 15 次，總共 15.002 秒 & 3、6、9、12 秒各完成 5 個 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{沒有傳 ctx，timeout 的設定完全沒有作用。}deadline 是 1 秒，最慢的 request 等了 12 秒，而且回的是 200。錯誤率是 0，只有延遲變長，比回 500 更不容易被監控發現。
+
+\textbf{ctx 管得到排隊的那一段。}有傳 ctx 的 20 個 request 裡，5 個拿到了連線，在等 MySQL 的時候 deadline 到了；另外 15 個連連線都沒有拿到，每個剛好排了 1.000 秒就被叫停。兩種得到的是同一個 error。
+
+\textbf{漏傳 ctx 占住的是連線。}沒有傳 ctx 的那一輪，後面 15 個 request 不是在等 MySQL，而是在等前面的人歸還連線。一個 service 通常只有一個 pool，所以一個漏傳 ctx 的 API 會拖慢所有的 API。
+
+有傳 ctx 的那一輪，在第 2 秒用 \code*{SHOW PROCESSLIST} 看 MySQL：
+
+\begin{codeout}
+Id    Command  Time  State       Info
+437   Query    2     User sleep  SELECT SLEEP(3)
+438   Query    2     User sleep  SELECT SLEEP(3)
+439   Query    2     User sleep  SELECT SLEEP(3)
+440   Query    2     User sleep  SELECT SLEEP(3)
+441   Query    2     User sleep  SELECT SLEEP(3)
+442   Sleep    1
+443   Sleep    1
+444   Sleep    1
+\end{codeout}
+
+\textbf{MySQL 那邊的查詢還在跑。}程式在第 1 秒就回了 500，但是第 2 秒的時候，那 5 個查詢還在執行。
+
+\textbf{被放棄的連線不算在 pool 的上限裡。}442 到 444 是 driver 關掉舊的連線之後，pool 新開的。這個時候 MySQL 上總共有 8 條連線，而 pool 的上限是 5。
+
+% ============================================================
+\blk{常見誤解}
+
+\myth{\code{sql.Open} 會建立一條連線。}
+     {它只建立 pool，不會真的連線。要確認連得上，用 \code{PingContext}。}
+
+\myth{\code{*sql.DB} 是一條連線，每個 request 要開一個。}
+     {它是 pool，整個 service 共用一個。每個 request 開一個，等於沒有 pool。}
+
+\myth{goroutine 開得越多，同時能做的查詢就越多。}
+     {同時能做幾個查詢由 pool 的上限決定。實測 200 個 request 同時進來，上限是 5 的時候，每秒只完成 50 個。}
+
+\myth{pool 的上限設大一點比較保險。}
+     {所有 instance 加起來超過 MySQL 的 \code{max_connections}，查詢會直接失敗。實測得到 \code*{Error 1040}。}
+
+\myth{DB 很慢，一定是 MySQL 的問題。}
+     {也可能是在自己的 pool 排隊。這時 MySQL 很閒，要看的是 \code{WaitCount}。}
+
+\myth{有設定 server 的 timeout，查詢就會在時間到的時候停。}
+     {要把 ctx 傳給查詢才有用。實測沒有傳的 request 等了 12 秒，而且回 200。}
+
+\myth{傳了 ctx，deadline 到的時候 MySQL 會停止查詢。}
+     {停的是程式這一邊的等待。實測第 2 秒的時候，MySQL 還在執行那些查詢。DB 這邊要另外用 \code{max_execution_time}。}
+
+\myth{有上萬個 request 在等 DB，就會有上萬個 thread。}
+     {等 pool 和等網路都只有 goroutine 停下來。實測 goroutine 是 413 的時候，thread 是 20。}
+
+\myth{用了 ORM，就不用管 pool 的設定。}
+     {ORM 底下是同一個 \code{database/sql}。三個參數一樣要設。}
+
+\myth{request 結束之後，goroutine 的數量應該回到啟動時的數字。}
+     {會多出 pool 裡保留的連線數，每條連線有一個 goroutine。這不是 leak。}
+
+% ============================================================
+\blk{延伸問答}
+
+\qa{pool 的上限要設多少？}
+   {先算兩個邊界。上界：MySQL 的 \code{max_connections} 除以 instance 的數量，再留餘裕給其他的 service 和管理用的連線。下界：需要的每秒查詢數乘以一次查詢的時間。在這個範圍裡選一個數字，上線之後看 \code{WaitCount} 和延遲來調。設得太大沒有好處，DB 同時執行太多查詢，每一個都會變慢。}
+
+\qa{pool 滿了會怎樣？}
+   {新的查詢排隊等連線。有傳 ctx 的話，等到 deadline 就得到 error；沒有傳的話會一直等，goroutine 越積越多。}
+
+\qa{\code{MaxIdleConns} 要設多少？}
+   {通常設成和 \code{MaxOpenConns} 一樣，或是接近。設得小，尖峰過後連線會被關掉，下一次尖峰又要重新建立；建立一條連線要經過 TCP 和認證，比一次查詢慢很多。}
+
+\qa{\code{ConnMaxLifetime} 為什麼需要？}
+   {MySQL 自己有閒置的時間限制，中間的 load balancer 和防火牆也會把太久沒有動靜的連線切掉，而且不會通知 client。設一個比這些限制短的時間，讓連線在被切斷之前就先換新的。常見的是幾分鐘到一小時。}
+
+\qa{啟動的時候要不要先把連線建好？}
+   {要求一啟動就能承受流量的 service 會這樣做。連線是第一次用到才建立的，剛啟動時的第一批 request 要多付這個成本。在開始接流量之前先執行幾次 \code{PingContext}，或是先跑幾個查詢，pool 裡就有連線了（\chref{ch:redis-cache}{21}的 warm-up）。}
+
+\qa{怎麼找出沒有傳 ctx 的地方？}
+   {三個方法。靜態檢查：用 linter 禁止不帶 ctx 的 method。執行時：goroutine dump 裡如果有很多停在 \code{database/sql} 的 goroutine，而且時間超過 timeout，就是沒有傳。監控：某個 API 的延遲超過 server 的 timeout，表示它裡面有不受 deadline 控制的等待。}
+
+\qa{一個 request 裡要查好幾次 DB，會占好幾條連線嗎？}
+   {依序查的話，每次用完就還，同一時間只占一條。同時用好幾個 goroutine 去查，才會同時占好幾條。transaction 是例外：從開始到 commit，整個過程占著同一條連線，所以 transaction 裡不要做呼叫外部 service 這種慢的事。}

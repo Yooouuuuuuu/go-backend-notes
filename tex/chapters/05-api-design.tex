@@ -1,0 +1,351 @@
+\chapter{API 設計}
+\label{ch:api-design}
+
+\begin{gist}
+對外的 API 和內部的程式碼最大的差別是：發布之後就改不動了。別人的程式已經照著它寫，那些程式你看不到，也改不了。所以設計的時候看三件事：呼叫者猜不猜得到、之後改不改得動、出錯時對方看不看得懂。
+
+猜得到，靠全平台一致的命名、分頁和 response 格式。改得動，靠版本，以及「只加不改」這條規則。看得懂，靠正確的 status code、穩定的錯誤代碼，還有每個 response 都帶著的 request id。
+\end{gist}
+
+% ============================================================
+\blk{原理}
+
+\section{三個標準}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.6cm}LL@{}}
+\toprule
+\hd{標準} & \hd{意思} & \hd{對應的做法} \\
+\midrule
+\endhead
+猜得到 & 看過一個 API，就猜得出其他 API 的樣子 & 一致的命名、一致的分頁、一致的 response 格式 \\*
+改得動 & 之後加功能，不會弄壞現有的呼叫者 & 版本、只加不改的相容規則 \\*
+出錯時看得懂 & 呼叫者能用程式判斷發生了什麼、該不該 retry & 統一的錯誤格式、穩定的錯誤代碼、request id \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+這一章的做法都和 framework 無關。用 Kratos 怎麼實作，在\chref{ch:kratos-errors}{14}。
+
+\section{資源與動作}
+
+path 表示「東西」，HTTP method 表示「對它做什麼」。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.4cm}P{6.2cm}L@{}}
+\toprule
+\hd{動作} & \hd{method 與 path} & \hd{成功時的 status code} \\
+\midrule
+\endhead
+列表 & \code*{GET /v1/orders} & 200 \\*
+取一筆 & \code*{GET /v1/orders/{id}} & 200 \\
+新增 & \code*{POST /v1/orders} & 200 或 201 \\
+修改 & \code*{PATCH /v1/orders/{id}} & 200 \\
+刪除 & \code*{DELETE /v1/orders/{id}} & 200 或 204 \\*
+不屬於增刪改查的動作 & \code*{POST /v1/orders/{id}:cancel} & 200 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\begin{itemize}
+  \item path 用名詞的複數、小寫。不要把動詞放進去，例如 \code{/getOrder}、\code{/createOrder}。
+  \item 取消、退款這類動作，用「資源、冒號、動詞」表示，或是做成子資源。全平台選一種寫法。冒號的寫法來自 Google 的 API 設計指南，proto 的 \code{google.api.http} 支援它。
+  \item \code{GET} 不能改變資料。瀏覽器、proxy、爬蟲都假設 \code{GET} 可以任意重送。
+  \item \code{PUT} 是整筆取代，\code{PATCH} 是只改有給的欄位。大部分的「修改」其實是後者。
+\end{itemize}
+
+\section{版本與相容}
+
+path 帶著主版號，例如 \code{/v1/}。規則是只加不改：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}LP{5.4cm}@{}}
+\toprule
+\hd{改動} & \hd{要不要開新版本} \\
+\midrule
+\endhead
+新增 API；request 新增可以不填的欄位；response 新增欄位 & 不用，舊的呼叫者不受影響 \\*
+刪掉欄位；改欄位的名字或型別；把可以不填改成必填；改變既有欄位的意思；改錯誤代碼 & 要，這些會讓舊的呼叫者壞掉 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+真的要做不相容的改動時，開 \code{/v2/}，讓 v1 和 v2 並存一段時間，公告 v1 停用的日期。
+
+這條規則也需要呼叫者配合。文件要寫明「遇到不認得的欄位請忽略」。否則你在 response 加一個欄位，對方嚴格解析的程式就壞了。enum 也一樣，要註明之後可能新增值。
+
+\section{分頁}
+
+列表一定要分頁，而且每頁的筆數要有上限。沒有分頁的列表，資料一多就會拖垮 DB。等到發布之後才加分頁，本身就是不相容的改動。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}LL@{}}
+\toprule
+ & \hd{offset（頁碼）} & \hd{cursor（游標）} \\
+\midrule
+\endhead
+參數 & \code{page=3&page_size=20} & \code{page_size=20&page_token=...} \\*
+越後面的頁 & 越慢。DB 要先掃過前面所有的 row，再丟掉 & 一樣快。直接用 index 定位 \\
+翻頁時有新資料寫入 & 可能重複，也可能漏掉 & 不會 \\
+能不能跳到第 N 頁 & 能 & 不能，只能一頁一頁往後 \\*
+適合 & 後台的管理介面 & 對外的 API、資料量大的列表 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+兩種寫法對應的 SQL：
+
+\begin{codeout}
+-- offset：第 3 頁，每頁 20 筆
+SELECT ... FROM orders ORDER BY id LIMIT 20 OFFSET 40;
+
+-- cursor：上一頁最後一筆的 id 是 40
+SELECT ... FROM orders WHERE id > 40 ORDER BY id LIMIT 20;
+\end{codeout}
+
+對外的 API 優先用 cursor。設計上有四個重點：
+
+\begin{itemize}
+  \item response 帶一個 \code{next_page_token}，呼叫者把它原樣放進下一次的 \code{page_token}。空字串表示沒有下一頁。
+  \item token 對呼叫者是一串看不懂的字。裡面放什麼由 server 決定，通常是上一頁最後一筆的排序 key。之後要換排序的方式，token 的內容跟著換就好，呼叫者不用改。
+  \item 排序的 key 要唯一。用時間排序時，要把 ID 加進去一起比，否則同一個時間的兩筆資料會被跳過或重複。
+  \item \code{page_size} 要有預設值和上限。超過上限就當成上限，不必回錯誤。
+\end{itemize}
+
+token 如果只是 base64 編碼，呼叫者可以自己解開再改。裡面只有一個 ID 的時候沒有關係。如果放了過濾的條件，或是和權限有關的資料，就要加上簽名或加密。
+
+\section{錯誤的格式}
+
+所有 API 的錯誤都長得一樣，呼叫者只要寫一次錯誤處理。
+
+\begin{codeout}
+HTTP/1.1 404 Not Found
+
+{
+  "code": 404,
+  "reason": "ORDER_NOT_FOUND",
+  "message": "order 123 not found",
+  "request_id": "7f3a9c1e"
+}
+\end{codeout}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.2cm}P{4.6cm}L@{}}
+\toprule
+\hd{欄位} & \hd{給誰用} & \hd{規則} \\
+\midrule
+\endhead
+HTTP status code & API Gateway、監控、HTTP client & 粗的分類。4xx 是呼叫者的問題，5xx 是 server 的問題 \\*
+\code{reason} & 呼叫者的程式 & 穩定的英文大寫代碼。發布之後不能改，它是合約的一部分 \\*
+\code{message} & 人 & 措辭可以改。不能有內部的細節，例如 DB 的位址、SQL、stack \\*
+\code{request_id} & 客服與除錯 & 呼叫者回報問題時附上，server 這邊用它查 log \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+兩種特別容易漏掉的錯誤，也要是同一個格式：
+
+\begin{itemize}
+  \item \textbf{path 不存在（404）和 method 不對（405）。}這兩種錯誤在進到 handler 之前就發生了，通常由 framework 的預設行為處理，格式常常和其他錯誤不一樣。
+  \item \textbf{沒有預期到的錯誤（500）。}底層的 error 訊息不能原樣回給呼叫者。對外只給固定的 \code{INTERNAL}，詳細的內容寫進 log，兩邊用 request id 對起來。
+\end{itemize}
+
+\section{HTTP status code}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{1.2cm}P{6.4cm}L@{}}
+\toprule
+\hd{code} & \hd{意思} & \hd{呼叫者該不該 retry} \\
+\midrule
+\endhead
+400 & 參數或格式不對 & 不該，再送一次也一樣 \\*
+401 & 身分驗證失敗：沒帶憑證、簽名錯誤 & 不該 \\
+403 & 身分對了，但沒有權限 & 不該 \\
+404 & 資源不存在，或 path 不存在 & 不該 \\
+405 & path 存在，但 method 不對 & 不該 \\
+409 & 和目前的狀態衝突：重複建立、庫存不足 & 不該 \\
+422 & 格式正確，但內容不被接受 & 不該 \\
+429 & 太頻繁 & 該。照 \code{Retry-After} 等一下再試 \\
+500 & server 的程式出錯 & 看情況，要配合 idempotency key \\
+503 & 暫時無法服務 & 該 \\*
+504 & 處理超過 timeout & 該。但不確定上一次有沒有成功，所以一定要配合 idempotency key \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+對呼叫者最有用的資訊是「該不該 retry」。4xx 大多是再送也沒有用，429 和 5xx 才值得再試。這一點要寫進文件。
+
+\section{成功的 response：直接回資料，或是包一層}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.4cm}LL@{}}
+\toprule
+ & \hd{直接回資料} & \hd{外面包一層} \\
+\midrule
+\endhead
+樣子 & \code{{"id":"1","title":"..."}} & \code{{"code":0,"message":"ok","data":{...},"request_id":"..."}} \\*
+成功與否看哪裡 & HTTP status code & \code{code} 這個欄位 \\*
+常見於 & Google、Stripe、GitHub 的 API & 許多中文圈的開放平台 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+兩種都可以，重點是全平台一致。包一層的時候，HTTP status code 仍然要正確。不要所有的錯誤都回 200，再靠 \code{code} 區分：API Gateway、監控和 HTTP client 只看 status code，那樣做它們就看不到錯誤了。
+
+\section{request id}
+
+每個 request 在最外層拿到一個唯一的 ID，之後出現在三個地方：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{5.2cm}L@{}}
+\toprule
+\hd{出現的地方} & \hd{用途} \\
+\midrule
+\endhead
+response 的 header，例如 \code{X-Request-Id} & 成功的 response 也有，呼叫者可以記在自己的 log 裡 \\*
+response 的 body & 錯誤的時候，呼叫者不用另外去讀 header \\*
+server 的每一行 log & 用同一個 ID 找出這一次 request 的完整紀錄 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+產生 ID 的位置要夠外層，要在比對 path 之前。這樣連 404 和 405 的 response 都會有 request id。
+
+\section{欄位的細節}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.6cm}P{6.2cm}L@{}}
+\toprule
+\hd{項目} & \hd{做法} & \hd{原因} \\
+\midrule
+\endhead
+命名 & 全平台統一用 \code{snake_case} 或 \code{camelCase} & 混用的話，呼叫者每個欄位都要查文件 \\*
+64 位元整數的 ID & 用字串傳 & JavaScript 的數字超過 2 的 53 次方就會失準 \\
+時間 & RFC 3339 的字串，帶時區，例如 \code{2026-11-25T13:30:00Z} & 不會有時區和單位（秒或毫秒）的誤會 \\
+金額 & 最小貨幣單位的整數，或是字串，另外帶幣別 & 浮點數有誤差 \\
+enum & 有意義的字串，例如 \code{"PAID"} & 數字要查表才知道意思 \\*
+空值 & 約定好「沒有」是省略欄位，還是給 \code{null} & 兩種混用，呼叫者要寫兩套判斷 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{會改資料的 API 要能安全地重送}
+
+網路不可靠。呼叫者送出「建立訂單」之後 timeout，他不知道訂單到底有沒有建立。沒有保護的話，重送會多一筆訂單，不重送又可能漏單。
+
+解法是 idempotency key。呼叫者替每一次想做的事產生一個唯一的 key，放進 \code{Idempotency-Key} 這個 header。server 記住這個 key 處理過的結果，同一個 key 再來，就直接回上一次的結果，不再執行。細節在\chref{ch:idem}{8}。
+
+\section{檢查表}
+
+\begin{itemize}
+  \item path 是名詞的複數，帶著版本；\code{GET} 不改資料。
+  \item 列表有分頁，每頁的筆數有上限。
+  \item 錯誤的格式全平台一致，有穩定的 \code{reason} 和 \code{request_id}，包括 404 和 405。
+  \item status code 正確；錯誤訊息裡沒有內部的細節。
+  \item 很大的整數用字串、時間用 RFC 3339、金額不用浮點數。
+  \item 會改資料的 API 支援 idempotency key。
+  \item 改動只加不改；不相容的改動開新的版本。
+  \item 文件和程式碼來自同一個來源（\chref{ch:api-spec}{6}）。
+\end{itemize}
+
+% ============================================================
+\blk{實測}
+
+程式是 \code{open/01-envelope/main.go}。它有 55 筆寫在程式裡的假資料，不需要 DB，所有的 response 都走同一個格式：成功時包一層，錯誤時是上面那四個欄位。HTTP server 用的是 Kratos v2.9.2；Kratos 預設的格式長什麼樣，在\chref{ch:kratos-errors}{14}。
+
+\begin{tbl}[五種 request 的結果]
+\begin{xltabular}{\linewidth}{@{}P{4.6cm}P{1.6cm}L@{}}
+\toprule
+\hd{request} & \hd{status} & \hd{response 的內容} \\
+\midrule
+\endhead
+\code*{GET /v1/items/7} & 200 & \code{code} 是 0，資料放在 \code{data} 裡，有 \code{request_id}。header 也有 \code{X-Request-Id} \\*
+\code*{GET /v1/items/999} & 404 & \code{reason} 是 \code{ITEM_NOT_FOUND} \\
+\code*{GET /v1/boom}，handler 回傳一個普通的 error & 500 & \code{reason} 是 \code{INTERNAL}，\code{message} 是 \code*{internal error} \\
+\code*{GET /nothing} & 404 & \code{reason} 是 \code{ROUTE_NOT_FOUND} \\*
+\code*{POST /v1/items} & 405 & \code{reason} 是 \code{METHOD_NOT_ALLOWED} \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{五種情況是同一個形狀。}後四種都有 \code{code}、\code{reason}、\code{message}、\code{request_id}，呼叫者只要寫一份錯誤處理。
+
+\textbf{內部的細節只留在 server。}\code{/v1/boom} 模擬資料層回傳一個連不上 DB 的 error，訊息裡有 DB 的位址 \code{10.0.0.8:3306}。對外只看得到 \code*{internal error}；server 的 log 印出完整的訊息，前面帶著同一個 request id，兩邊對得起來。
+
+\textbf{404 和 405 也有 request id。}表示產生 request id 的那一層包在比對 path 的外面，打到不存在的 path 也會經過它。
+
+\begin{tbl}[分頁，55 筆資料，預設每頁 10 筆，上限 20 筆]
+\begin{xltabular}{\linewidth}{@{}P{4.6cm}L@{}}
+\toprule
+\hd{query} & \hd{結果} \\
+\midrule
+\endhead
+\code{page_size=3} & 第 1 到 3 筆，\code{next_page_token} 是 \code{Mw} \\*
+\code{page_size=3&page_token=Mw} & 第 4 到 6 筆，token 是 \code{Ng}。沒有重複，也沒有漏 \\
+\code{page_size=100} & 只回 20 筆，沒有報錯，token 是 \code{MjA} \\
+\code{page_token=NTA} & 第 51 到 55 筆，token 是空字串 \\*
+\code{page_token=a.b} & 400，\code{reason} 是 \code{INVALID_PAGE_TOKEN}，不是 500 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{token 是不透明的。}\code{Mw} 其實是數字 3 經過 base64 編碼的結果，也就是上一頁最後一筆的 ID。呼叫者不需要知道這件事，把拿到的 token 原樣帶回來就好。
+
+\textbf{亂寫的 token 是呼叫者的錯。}解不開的 token 要回 400，不能讓它變成 500。
+
+% ============================================================
+\blk{常見誤解}
+
+\myth{所有的 response 都回 200，再用 body 裡的 \code{code} 區分成功和失敗，比較單純。}
+     {API Gateway、監控和 HTTP client 只看 status code。全部回 200，它們就看不到錯誤。包一層的時候 status code 也要正確。}
+
+\myth{資料不多，列表可以先不分頁，之後再加。}
+     {發布之後才加分頁，是不相容的改動。分頁和上限一開始就要有。}
+
+\myth{offset 分頁的問題只是後面的頁比較慢。}
+     {翻頁的途中有新資料寫入時，它還會讓資料重複或漏掉。}
+
+\myth{page token 的格式可以寫進文件，讓呼叫者自己組。}
+     {token 要對呼叫者不透明。一旦有人依賴它的內容，server 就不能再換實作的方式。}
+
+\myth{在 response 多加一個欄位，一定是安全的。}
+     {只有在呼叫者會忽略不認得的欄位時才安全。這個要求要寫進文件。}
+
+\myth{錯誤訊息越詳細，對方越好除錯。}
+     {詳細的內容裡常常有 DB 的位址、SQL 或 stack。對外給穩定的代碼和 request id，細節放在 server 的 log。}
+
+\myth{呼叫者可以用 \code{message} 的內容判斷是哪一種錯誤。}
+     {\code{message} 是給人看的，措辭可以改。給程式判斷的是 \code{reason}，它才是合約的一部分。}
+
+\myth{404 和 405 是 framework 回的，格式不用管。}
+     {對呼叫者來說，它們和其他錯誤沒有分別。格式不一致，他就要多寫一套處理。}
+
+\myth{ID 是整數，在 JSON 裡用數字傳最自然。}
+     {64 位元的整數超過 2 的 53 次方，JavaScript 就會失準。對外用字串。}
+
+\myth{不屬於增刪改查的動作，只能把動詞放進 path，例如 \code{/cancelOrder}。}
+     {用 \code*{POST /v1/orders/{id}:cancel}，或是做成子資源。資源還是放在 path 裡。}
+
+% ============================================================
+\blk{延伸問答}
+
+\qa{cursor 的 token 裡放什麼？}
+   {上一頁最後一筆的排序 key，編碼成一串不透明的字。排序的 key 要唯一，用時間排序時要加上 ID 一起比。編碼不是加密，不能放機密的資料；如果內容不能被竄改，要另外加上簽名。}
+
+\qa{怎麼做不相容的改動？}
+   {開新的版本，新舊並存。公告舊版停用的日期，監控舊版的流量，主動通知還在用的呼叫者，等流量歸零再下線。}
+
+\qa{成功的 response 要不要包一層？}
+   {兩種都有大型的平台在用，選一種之後全平台一致就好。直接回資料比較貼近 HTTP 原本的設計；包一層的好處是每個 response 都有固定的位置放 request id 這類資料。不論選哪一種，status code 都要正確。}
+
+\qa{新增成功要回 200 還是 201？}
+   {HTTP 的定義裡，201 表示建立了新的資源，通常會帶 \code{Location} 這個 header 指出它的位置。實務上兩種都有人用。和其他項目一樣，重點是全平台一致，並且寫進文件。}
+
+\qa{429 和 503 差在哪裡？}
+   {429 是「這個呼叫者」太頻繁，其他人不受影響。503 是 server 整體暫時無法服務。兩種都應該帶 \code{Retry-After}，告訴對方多久之後再試。}
+
+\qa{409 用在什麼情況？}
+   {request 本身沒有問題，但和資料目前的狀態衝突。例如用已經存在的名稱註冊、取消一筆已經出貨的訂單，或是同一個 idempotency key 的第一個 request 還在處理中。}
+
+\qa{只想修改一個欄位，要怎麼分辨「沒有給」和「改成空的」？}
+   {這是部分更新一定會遇到的問題。常見的做法有兩種：用 \code{PATCH}，只處理 body 裡出現的欄位；或是另外帶一個清單，明確列出這次要改哪些欄位。proto 的 \code{FieldMask} 就是後者。}

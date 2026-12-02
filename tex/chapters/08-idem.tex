@@ -1,0 +1,288 @@
+\chapter{安全（二）：idempotency 與 rate limit}
+\label{ch:idem}
+
+\begin{gist}
+網路不可靠，所以合法的呼叫者 retry 是正常的事。問題是「建立訂單」這種 request 送兩次，會不會變成兩筆訂單。idempotency key 解決這件事：呼叫者替每一次想做的事產生一個唯一的 key，retry 時帶同一個 key；server 看到同一個 key，就回上一次的結果，不再執行。
+
+rate limit 解決另一件事：不讓單一個呼叫者把資源用光。每個接入方有自己的額度，用過幾次記在 Redis 裡，超過就回 429，並且告訴對方多久之後再試。
+
+兩者的核心各是一個 atomic 的 Redis 指令。idempotency 用「不存在才寫入」，rate limit 用「加 1 並取回新的值」。
+\end{gist}
+
+% ============================================================
+\blk{原理}
+
+\section{重放和重複執行是兩件事}
+
+\chref{ch:sign}{7}的 nonce 和這一章的 idempotency key，都是「同樣的東西再來一次」，處理的方式卻相反。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.4cm}LL@{}}
+\toprule
+ & \hd{nonce} & \hd{idempotency key} \\
+\midrule
+\endhead
+要處理的情況 & 攻擊者重送別人的 request & 合法的呼叫者自己 retry \\*
+重複時怎麼辦 & 拒絕 & 接受，回上一次的結果，不再執行 \\
+誰產生 & 呼叫者，每個 request 都不一樣 & 呼叫者，同一件事 retry 時用同一個 \\
+retry 的時候 & 換新的 nonce，重新簽名 & 不變 \\
+保存多久 & 和 timestamp 容許的範圍一樣，幾分鐘 & 比較久，常見的是 24 小時 \\*
+Redis 的指令 & \code{SetNX} & \code{SetNX} \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+所以一個合法的 retry，帶的是新的 nonce、新的簽名，以及和上一次相同的 idempotency key。
+
+\section{idempotency key 的流程}
+
+\begin{enumerate}
+  \item 呼叫者替這一次的操作產生一個唯一的 key，放在 \code{Idempotency-Key} 這個 header。retry 時用同一個 key。
+  \item server 收到之後，用「不存在才寫入」在 Redis 占住這個 key，狀態記成處理中。
+  \item 占到的那個 request 執行真正的工作，完成後把 response 存進這個 key。
+  \item 沒占到的 request 讀出 key 的內容，再決定怎麼回。
+\end{enumerate}
+
+\begin{tbl}[同一個 key 再來一次時]
+\begin{xltabular}{\linewidth}{@{}P{5.6cm}L@{}}
+\toprule
+\hd{key 目前的狀態} & \hd{server 怎麼回} \\
+\midrule
+\endhead
+已經有 response，request 的內容也相同 & 直接回上一次的 response，不執行。可以加一個 header 表示這是重播的結果 \\*
+還在處理中 & 409，請對方稍後再試 \\*
+request 的內容和上一次不同 & 422。這表示呼叫者把同一個 key 用在兩件不同的事情上 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+占位的那一步：
+
+\begin{codego}
+ok, err := rdb.SetNX(ctx, key, "PROCESSING", 30*time.Second).Result()
+if ok {
+    // 占到了：執行，完成後把 response 存回這個 key
+} else {
+    // 沒占到：讀出內容。有 response 就直接回，還在處理中就回 409
+}
+\end{codego}
+
+key 一定要由呼叫者產生。server 沒辦法判斷兩個內容一樣的 request 是「同一件事的 retry」，還是「真的想買兩次」。
+
+\section{idempotency key 的細節}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.4cm}L@{}}
+\toprule
+\hd{項目} & \hd{做法} \\
+\midrule
+\endhead
+key 的範圍 & 加上 AppKey。不同的接入方用到相同的 key，不會互相影響 \\*
+保存多久 & 常見的是 24 小時。太短，保護不到比較晚才來的 retry；太長，占空間 \\
+怎麼知道內容相不相同 & 占位時把 request 內容的 hash 一起存起來，之後拿來比 \\
+執行失敗了 & 可以 retry 的錯誤（例如 500）要把占位刪掉，對方才有辦法重試。結果確定的錯誤（例如 400）可以和成功一樣存起來 \\
+處理到一半程式掛掉 & 占位要有 TTL。否則這個 key 會永遠卡在處理中 \\*
+套用在哪些 API & 只需要套在會改資料、而且重複執行會出問題的 API，主要是新增 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{Redis 的 idempotency 不是絕對的}
+
+占位有 TTL，這是為了不讓 key 卡死，但也留下一個洞：真正的工作如果做得比 TTL 久，占位過期了，第二個 request 會進來重複執行。Redis 自己也可能掉資料。
+
+所以重要的資料，要再加上 DB 的 unique index 當最後一道防線。例如訂單的 table 對「接入方、對方的訂單編號」建立 unique index，第二筆一定寫不進去。兩者通常一起用：idempotency key 處理絕大多數的情況，而且能回上一次的結果；unique index 保證最壞的情況下也不會有兩筆。寫入的部分在\chref{ch:mysql-write}{19}。
+
+\section{rate limit 的三種算法}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.0cm}LL@{}}
+\toprule
+\hd{算法} & \hd{做法} & \hd{特性} \\
+\midrule
+\endhead
+fixed window & 每個時間區間（例如每 10 秒）一個計數器，超過就拒絕 & 最簡單。兩個區間交界的地方，可能在很短的時間內通過兩倍的量 \\*
+sliding window & 計算「從現在往回一段時間」之內的 request 數 & 比較平滑，成本比較高 \\*
+token bucket & 桶子以固定的速度補充 token，request 要拿到 token 才能通過 & 允許短時間的突發，長期的平均受到限制。最常用 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+fixed window 的寫法，核心是 \code{Incr}：
+
+\begin{codego}
+// 每 10 秒換一個 key
+key := "rl:" + appKey + ":" + strconv.FormatInt(time.Now().Unix()/10, 10)
+n, err := rdb.Incr(ctx, key).Result() // 加 1，並拿回加完之後的值
+if n == 1 {
+    rdb.Expire(ctx, key, 10*time.Second) // 這個區間的第一次：設定 TTL
+}
+if n > 30 {
+    // 超過額度：回 429
+}
+\end{codego}
+
+\code{Incr} 的讀和寫在 Redis 裡是一個動作。如果拆成「先讀目前的數字、判斷、再寫回去」，同時到的 request 會讀到同一個數字，算出來的次數就會比實際的少。
+
+\section{兩種 rate limit}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.8cm}LL@{}}
+\toprule
+ & \hd{每個接入方的額度} & \hd{保護 service 自己} \\
+\midrule
+\endhead
+目的 & 公平。不讓一個呼叫者占掉所有的資源 & 不讓這個 instance 被壓垮 \\*
+依據 & 驗證過的身分 & 這個 instance 現在的負載，或是整體的 request 數 \\*
+計數放在哪裡 & Redis。多個 instance 才會共用同一個數字 & instance 自己的記憶體 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+兩種會同時存在，互相不能取代。
+
+\section{被限制的時候回什麼，以及放在哪裡}
+
+被限制時回 429，並且用 \code{Retry-After} 這個 header 告訴對方多久之後可以再試。沒有這個 header，對方的程式多半會立刻 retry，反而更糟。
+
+位置有兩個要求：
+
+\begin{itemize}
+  \item \textbf{在驗證身分之後。}不然不知道要算在誰的額度上。還沒通過驗證的流量，另外按照 IP 限制。
+  \item \textbf{在花成本的操作之前。}idempotency 的檢查也算在內：已經被限制的 request，不應該再去動 idempotency 的紀錄。
+\end{itemize}
+
+把這兩章的檢查排在一起，一個 request 依序經過：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{0.6cm}P{4.2cm}L@{}}
+\toprule
+ & \hd{檢查} & \hd{為什麼在這個位置} \\
+\midrule
+\endhead
+1 & 產生 request id & 最外層。後面任何一層回的錯誤都帶得到它 \\*
+2 & 驗簽、timestamp、nonce & 需要原始的 body；越早擋掉不合法的 request 越省資源 \\
+3 & rate limit & 已經知道是誰；在其他花成本的操作之前 \\
+4 & 權限的範圍 & 這個接入方能不能呼叫這個 API \\
+5 & idempotency & 只套在會改資料的 API \\
+6 & 參數的檢查 & 格式不對的 request 不用進到 business logic \\*
+7 & handler 與 business logic & 資料層級的授權在這裡，因為要查了資料才能判斷 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+用 Kratos 的時候，每一項放在 Filter 還是 middleware，在\chref{ch:kratos-security}{16}。
+
+% ============================================================
+\blk{實測}
+
+程式是 \code{open/03-idem/main.go}，需要 Redis。為了能直接用 curl 測，這個程式不驗簽，直接相信 \code{X-App-Key} 這個 header。建立訂單的 handler 故意花 0.3 秒。rate limit 是 fixed window，每個接入方每 10 秒 30 次。
+
+\begin{tbl}[idempotency key]
+\begin{xltabular}{\linewidth}{@{}P{5.2cm}LP{1.8cm}@{}}
+\toprule
+\hd{做了什麼} & \hd{結果} & \hd{建立幾筆} \\
+\midrule
+\endhead
+key 是 \code{k1}，同樣的內容送兩次 & 兩次都是 200，\code{order_id} 都是 1。第二次多了 \code{Idempotent-Replayed: true} 這個 header & 1 \\*
+key 是 \code{k1}，內容換成另一個商品 & 422 \code{IDEMPOTENCY_KEY_REUSED} & 0 \\
+不帶 key，同樣的內容送兩次 & 兩次都是 200，\code{order_id} 是 2 和 3 & 2 \\
+key 是 \code{k2}，20 個 request 同時送 & 1 個 200，19 個 409 & 1 \\*
+等上面的做完，同一個 key 再送一次 & 200，拿到的是同一筆訂單 & 0 \\
+\bottomrule
+\end{xltabular}
+\tblnote{總共送了 27 個建立訂單的 request，實際只建立 4 筆。}
+\end{tbl}
+
+\textbf{保護的是「同一件事」，不是「同樣的內容」。}帶著相同的 key 才算同一次。沒有帶 key 的兩個 request，內容完全一樣，還是建立了兩筆訂單。
+
+\textbf{同時到達時只有一個會執行。}20 個 request 同時到，只有 1 個占到位子。其他 19 個拿到的是 409，不是上一次的結果，因為第一個還在處理，結果還不存在。如果寫成「先查有沒有，沒有再寫」，這裡會建立 20 筆。
+
+\textbf{重播的 response，\code{order_id} 相同，\code{request_id} 不同。}它們是兩次不同的 HTTP request，只是結果一樣。
+
+\begin{tbl}[rate limit]
+\begin{xltabular}{\linewidth}{@{}P{5.2cm}L@{}}
+\toprule
+\hd{做了什麼} & \hd{結果} \\
+\midrule
+\endhead
+接入方 \code{shop-b} 連續送 50 次 & 30 個 200，20 個 429 \\*
+接著再送一次，看 response 的內容 & 429 \code{RATE_LIMITED}，帶著 \code{Retry-After: 10} \\*
+另一個接入方 \code{shop-c} 送一次 & 200，不受影響 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{額度是每個接入方各自計算的。}\code{shop-b} 用完了，\code{shop-c} 照常通過。
+
+這個程式有三個簡化，正式的實作要補上：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.6cm}LL@{}}
+\toprule
+\hd{簡化} & \hd{後果} & \hd{正式的做法} \\
+\midrule
+\endhead
+任何錯誤都把占位刪掉 & 參數錯誤這種 retry 也沒有用的 request，每次都會重新執行 & 結果確定的錯誤也存起來，可以 retry 的錯誤才放掉占位 \\*
+占位 30 秒就過期 & 工作超過 30 秒的話，第二個 request 會進來重複執行 & DB 的 unique index 當最後一道防線 \\*
+\code{Retry-After} 固定是 10 秒 & 那是整個區間的長度，不是真正剩下的時間 & 回這個區間還剩幾秒 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+% ============================================================
+\blk{常見誤解}
+
+\myth{idempotency 和防重放是同一件事。}
+     {防重放是拒絕攻擊者重送的 request。idempotency 是接受合法的 retry，但保證只執行一次。}
+
+\myth{server 可以自己判斷重複：內容一樣的 request 就是同一個。}
+     {server 分不出「retry」和「真的要買兩次」。實測沒有帶 key 的兩個相同的 request，建立了兩筆訂單。key 要由呼叫者產生。}
+
+\myth{retry 的時候要換一個新的 idempotency key。}
+     {要用同一個，server 才認得出這是同一件事。每次都要換的是 nonce。}
+
+\myth{同一個 key 再來，一律回上一次的結果。}
+     {第一個還在處理時沒有結果可以回，要回 409。內容和上一次不同時，表示 key 用錯了，要回 422。}
+
+\myth{有了 idempotency key，就絕對不會重複執行。}
+     {占位有 TTL，Redis 也可能掉資料。重要的資料要加上 DB 的 unique index。}
+
+\myth{先查 key 存不存在，不存在再寫進去。}
+     {同時到的 request 都會查到不存在。實測 20 個同時到，用 \code{SetNX} 只有 1 個執行。}
+
+\myth{rate limit 的次數記在每個 instance 自己的記憶體裡就好。}
+     {有 3 個 instance，額度就變成 3 倍，而且每個 instance 看到的數字都不一樣。每個接入方的額度要記在 Redis。}
+
+\myth{rate limit 應該放在最前面，越早擋越好。}
+     {按接入方計算的 rate limit，要在驗證身分之後，否則不知道算在誰身上。}
+
+\myth{fixed window 設成每 10 秒 30 次，任何 10 秒之內最多就是 30 次。}
+     {前一個區間的最後 1 秒打 30 次，下一個區間的第 1 秒再打 30 次，2 秒之內就通過了 60 次。}
+
+\myth{超過額度時回 500 或 503 就可以。}
+     {要回 429，並且帶 \code{Retry-After}。對方才知道這是自己打太快，以及要等多久。}
+
+% ============================================================
+\blk{延伸問答}
+
+\qa{idempotency key 用 Redis 做，處理到一半程式掛掉怎麼辦？}
+   {占位有 TTL，時間到了會自己消失，所以不會永遠卡住，對方之後 retry 就能重新執行。但這也表示 Redis 的 idempotency 不是絕對的，重要的資料要有 DB 的 unique index。}
+
+\qa{執行失敗的結果要不要存起來？}
+   {看錯誤的種類。再試一次結果也一樣的錯誤，例如參數不對，可以和成功一樣存起來，retry 時直接回同一個錯誤。暫時性的錯誤，例如下游 timeout，要把占位刪掉，讓對方的 retry 有機會成功。}
+
+\qa{哪些 API 需要 idempotency key？}
+   {會改資料、而且做兩次和做一次的結果不一樣的 API，主要是新增，以及扣款、發送這類動作。查詢不需要。「把狀態設成已取消」這種做幾次結果都一樣的修改，本身就可以安全地重送。}
+
+\qa{rate limit 應該做在哪一層？}
+   {越前面越好，有 API Gateway 就做在 Gateway。但按接入方計算的限制，一定要在驗證身分之後。service 自己另外有一層，保護的是自己不被壓垮。}
+
+\qa{想要比 fixed window 更平滑，該怎麼做？}
+   {用 sliding window 或 token bucket。它們在 Redis 裡都需要好幾個步驟，例如先讀出剩下的 token、算出要補多少、再寫回去。這幾步必須是 atomic 的，通常寫成一段 Lua script 交給 Redis 執行。}
+
+\qa{被限制的 request 要不要算進額度？}
+   {常見的做法是算。這樣一個不停重試的呼叫者不會在每個區間一開始就把額度用完又立刻重來，而且實作最簡單：每個 request 都先加 1，再看結果有沒有超過。}
+
+\qa{idempotency 的紀錄要存什麼？}
+   {至少三樣：狀態（處理中或已完成）、request 內容的 hash、完成之後的 response，包括 status code 和 body。有了 hash 才分得出「同一個 key、不同的內容」；有了完整的 response，重播時才能回得和第一次一樣。}

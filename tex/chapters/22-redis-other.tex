@@ -1,0 +1,348 @@
+\chapter{Redis 的其他用途}
+\label{ch:redis-other}
+
+\begin{gist}
+Redis 的第二類用途，是存放好幾個 instance 之間要共用的狀態：用過的 nonce、idempotency 的紀錄、rate limit 的計數、Webhook 處理過的 event ID、lock。這些資料放在 process 的記憶體裡沒有用，因為下一個 request 可能進到另一個 instance。
+
+這些用途靠的是同一件事：Redis 的一個指令是 atomic 的。\code{SetNX} 把「看有沒有」和「寫入」合成一步，\code{Incr} 把「讀出來」和「加一」合成一步，所以同時進來的 request 不會互相蓋掉。
+
+和 cache 不一樣的地方在於壞掉的時候。cache 壞了可以改查 DB；nonce 和 idempotency 壞了要拒絕 request，否則讓 Redis 掛掉就能繞過檢查。
+\end{gist}
+
+% ============================================================
+\blk{原理}
+
+\section{一個指令是 atomic 的}
+
+Redis 用單一個 thread 依序執行收到的指令。一個指令執行的時候，不會有另一個指令插進來。
+
+所以關鍵是把檢查和修改放在同一個指令裡。拆成兩個指令，中間就有空隙：
+
+\begin{codego}
+// 錯：兩個指令之間，別的 request 可以插進來
+if n, _ := rdb.Exists(ctx, key).Result(); n == 0 {
+    rdb.Set(ctx, key, "1", ttl) // 兩個 request 都會走到這裡
+}
+
+// 對：一個指令，只有一個 request 會拿到 true
+ok, err := rdb.SetNX(ctx, key, "1", ttl).Result()
+\end{codego}
+
+這和\chref{ch:mysql-write}{19}把條件寫進 \code{UPDATE} 是同一個道理，只是換成了 Redis。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.4cm}L@{}}
+\toprule
+\hd{指令} & \hd{合成一步的兩件事} \\
+\midrule
+\endhead
+\code{SetNX}，帶 TTL & key 不存在才寫入，並且設定過期的時間。回傳有沒有寫入 \\*
+\code{Incr} & 讀出數字、加一、寫回去。回傳加完的值。key 不存在時從 0 開始 \\*
+\code{GetDel} & 讀出來並且刪除 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{五種用途}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.6cm}P{2.4cm}P{4.0cm}L@{}}
+\toprule
+\hd{用途} & \hd{指令} & \hd{key 的樣子} & \hd{已經存在的時候} \\
+\midrule
+\endhead
+nonce（\chref{ch:sign}{7}） & \code{SetNX} & \code{nonce:{app}:{nonce}} & 拒絕。這是重放 \\*
+idempotency（\chref{ch:idem}{8}） & \code{SetNX}，完成後 \code{Set} & \code{idem:{app}:{key}} & 回上一次的結果，或是回「處理中」 \\
+Webhook 去重（\chref{ch:webhook}{10}） & \code{SetNX} & \code{hook:{event id}} & 回 200，不再處理一次 \\
+rate limit（\chref{ch:idem}{8}） & \code{Incr} & \code{rl:{app}:{window}} & 數字超過上限就拒絕 \\*
+lock & \code{SetNX} & \code{lock:{resource}} & 別人正在做，等一下或是放棄 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+前三個都用 \code{SetNX}，差別只在「已經存在」代表什麼。nonce 重複是攻擊，要拒絕。idempotency key 重複是正常的 retry，要回上一次的結果。event ID 重複是對方的 retry，要回成功讓它停下來。
+
+\section{key 與 TTL}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.8cm}L@{}}
+\toprule
+\hd{原則} & \hd{說明} \\
+\midrule
+\endhead
+用前綴區分用途 & \code{nonce:}、\code{idem:}、\code{rl:}。同一個 Redis 裡不同用途的 key 才不會撞在一起，也方便分別觀察 \\*
+key 裡要有接入方 & 不同接入方的 nonce 或 idempotency key 可能剛好相同，不能互相影響 \\*
+每個 key 都要有 TTL & 沒有 TTL 的 key 會一直累積到記憶體用完 \\*
+TTL 由用途決定 & nonce：和 timestamp 容許的範圍一樣。idempotency：比對方會 retry 的時間長，常見的是 24 小時。去重：比對方 retry 的總時間長。rate limit：一個計算區間的長度 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+nonce 的 TTL 和 timestamp 的範圍要一致。nonce 先過期的話，舊的 request 可以在過期之後、timestamp 還有效的時候重放。
+
+\section{需要好幾個指令的時候}
+
+rate limit 的寫法是 \code{Incr} 之後，第一次的時候再 \code{Expire}。這是兩個指令：程式如果剛好在兩個之間掛掉，這個 key 就沒有 TTL，會永遠留著，那個接入方之後就一直被擋。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.6cm}LL@{}}
+\toprule
+\hd{做法} & \hd{效果} & \hd{適合} \\
+\midrule
+\endhead
+Lua script & 整段 script 當成一個指令執行，中間不會被插入 & 「讀出來、判斷、再寫」的邏輯 \\*
+\code{MULTI} 與 \code{EXEC} & 一組指令一起執行，中間不會被插入。但是不能用前一個指令的結果決定下一個，其中一個失敗也不會復原其他的 & 幾個固定的寫入要一起生效 \\*
+pipeline & 把幾個指令一次送出，減少網路的來回。不是 atomic 的 & 單純要快 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+用 Lua 把 rate limit 的兩步合成一步：
+
+\begin{codeout}
+local n = redis.call("INCR", KEYS[1])
+if n == 1 then
+    redis.call("EXPIRE", KEYS[1], ARGV[1])
+end
+return n
+\end{codeout}
+
+sliding window、token bucket 這類要先讀出狀態再計算的 rate limit，也都是用 Lua 寫的。
+
+Lua script 執行的時候，其他所有的指令都在等，所以它要很短，裡面不能有迴圈去掃大量的資料。
+
+\section{lock}
+
+好幾個 instance 之中只讓一個做某件事，例如同一個時間只有一個 instance 執行排程的工作。
+
+\begin{codego}
+token := uuid.NewString() // 每一次上鎖用不同的值
+ok, err := rdb.SetNX(ctx, "lock:report", token, 30*time.Second).Result()
+if err != nil || !ok {
+    return // 沒有拿到：別人正在做
+}
+defer unlock.Run(ctx, rdb, []string{"lock:report"}, token)
+\end{codego}
+
+釋放的時候要確認 lock 還是自己的，而且「確認」和「刪除」要是同一步，所以用 Lua：
+
+\begin{codeout}
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+    return redis.call("DEL", KEYS[1])
+end
+return 0
+\end{codeout}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.4cm}L@{}}
+\toprule
+\hd{細節} & \hd{原因} \\
+\midrule
+\endhead
+一定要有 TTL & 拿到 lock 的 process 掛掉的話，沒有 TTL 就永遠不會釋放 \\*
+值是每次不同的 token & 用來分辨這個 lock 是不是自己的 \\*
+釋放前先比對 token & 自己做得太久、lock 已經過期又被別人拿走的時候，直接刪除會刪到別人的 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+這種 lock 有一個根本的限制：TTL 到了它就會釋放，不管持有的人做完了沒有。process 可能因為 GC、網路、機器太忙而停頓，醒來的時候 lock 已經是別人的，而它自己不知道。所以 Redis 的 lock 適合用來「避免重複的工作」，不能當成正確性唯一的保證。不能出錯的操作，最後還是要有 DB 這一層：unique index，或是條件寫進 \code{UPDATE}（\chref{ch:mysql-write}{19}）。
+
+\section{Redis 出問題的時候}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.6cm}P{3.6cm}L@{}}
+\toprule
+\hd{用途} & \hd{做法} & \hd{理由} \\
+\midrule
+\endhead
+cache & 降級，改查 DB & cache 只是加速。但要保護 DB（\chref{ch:redis-cache}{21}） \\*
+nonce & 拒絕，回 503 & 放行的話，讓 Redis 變慢或掛掉就能重放 request \\
+idempotency & 拒絕，回 503 & 放行的話，retry 可能重複執行，例如扣兩次款 \\
+Webhook 去重 & 回 503，讓對方晚一點再送 & 對方本來就會 retry。晚一點處理，比重複處理好 \\
+rate limit & 放行，並且記錄 & 它保護的是資源，不是正確性。因為它壞掉而拒絕所有人，損失更大。也可以退回每個 instance 自己在記憶體裡計數 \\*
+lock & 當成沒有拿到 & 不確定有沒有別人在做，就不要做 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+判斷的原則只有一個：壞掉的時候放行，會不會出錯。會出錯的要拒絕，這叫 fail closed。只是少了一層保護或變慢的，可以放行，這叫 fail open。
+
+拒絕的時候回 503，而不是 401 或 400。503 表示問題在 server 這一邊、稍後可以再試，對方的程式才會 retry。
+
+不論選哪一種，Redis 的 timeout 都要短。等一個不會回應的 Redis 等上幾秒，比直接知道它壞了更糟。
+
+\section{Redis 裡的資料會不會掉}
+
+會。Redis 的資料主要在記憶體裡：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}L@{}}
+\toprule
+\hd{機制} & \hd{還是會掉資料的情況} \\
+\midrule
+\endhead
+RDB：定時把全部的資料存成快照 & 上一次快照之後的寫入 \\*
+AOF：把每一個寫入的指令記到檔案 & 預設每秒寫進磁碟一次，最多掉一秒 \\*
+replica & 複製是非同步的。主要的節點掛掉、replica 接手的時候，還沒有複製過去的寫入就沒有了 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+所以放在 Redis 的狀態，都要想過「這一筆不見了會怎樣」：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.0cm}LL@{}}
+\toprule
+\hd{用途} & \hd{紀錄不見的後果} & \hd{怎麼補} \\
+\midrule
+\endhead
+cache & 下一次重新載入 & 不用補 \\*
+rate limit & 那個區間多放了一些 request & 可以接受 \\
+nonce & 那個 request 在 timestamp 的範圍內可以被重放一次 & 範圍設得短；重要的操作再加上 idempotency \\
+idempotency & retry 會重複執行 & DB 的 unique index 當最後一道防線 \\*
+lock & 兩個 instance 同時在做 & 被保護的操作本身要經得起重複 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{記憶體滿了}
+
+Redis 可以設定最多用多少記憶體。到了上限之後怎麼辦，由 eviction policy 決定：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.4cm}LL@{}}
+\toprule
+\hd{policy} & \hd{行為} & \hd{適合} \\
+\midrule
+\endhead
+\code{noeviction} & 不刪任何東西，新的寫入直接失敗 & 放狀態的 Redis \\*
+\code{allkeys-lru} & 刪掉最久沒有被用到的 key & 純粹當 cache 的 Redis \\*
+\code{volatile-lru} & 只從有設 TTL 的 key 裡刪掉最久沒有用到的 & 兩種混在一起的時候 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+cache 和安全用的狀態放在同一個 Redis、又用了會刪 key 的 policy，記憶體吃緊的時候，nonce 和 idempotency 的紀錄可能被刪掉，而程式不會收到任何 error。所以兩種用途通常分成兩個 Redis：cache 的那個可以刪；放狀態的那個用 \code{noeviction}，滿了就讓寫入失敗，程式照「Redis 出問題」處理。
+
+\section{會拖慢整個 Redis 的操作}
+
+因為只有一個 thread 在執行指令，一個慢的指令會讓所有人等。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.2cm}L@{}}
+\toprule
+\hd{操作} & \hd{改用} \\
+\midrule
+\endhead
+\code{KEYS}，列出所有符合的 key & \code{SCAN}，分批掃 \\*
+很大的 value，或是有上百萬個元素的集合 & 拆成比較小的 key \\*
+用 \code{DEL} 刪除很大的 key & \code{UNLINK}，在背景釋放記憶體 \\*
+很長的 Lua script & 縮短，或是把一部分的計算搬回程式裡 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{其他的資料型別}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.6cm}LL@{}}
+\toprule
+\hd{型別} & \hd{是什麼} & \hd{常見的用途} \\
+\midrule
+\endhead
+string & 一個值。可以當成數字加減 & cache、計數、上面的各種紀錄 \\*
+hash & 一個 key 底下有好幾個欄位 & 一個物件的好幾個屬性，可以只讀或只改其中一個 \\
+list & 有順序的清單，兩端都可以放和拿 & 簡單的 queue \\
+set & 不重複的集合 & 標籤、「有沒有做過」的判斷 \\
+sorted set & 每個元素有一個分數，照分數排序 & 排行榜；sliding window 的 rate limit，用時間當分數 \\*
+stream & 只能往後加的 log，可以讓好幾個 consumer 分著讀 & 輕量的 message queue \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+% ============================================================
+\blk{實測}
+
+下面的結果來自前面各章的程式，環境是 Redis 7（Docker）、go-redis v9。這裡把它們放在一起，看的是 Redis 在每一種用途裡做了什麼。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.4cm}P{2.8cm}P{4.6cm}L@{}}
+\toprule
+\hd{用途} & \hd{程式} & \hd{做了什麼} & \hd{結果} \\
+\midrule
+\endhead
+nonce & \code{open/02-secure} & 同一個簽好的 request 原樣送三次 & 第一次 200，後兩次 401 \code{REPLAYED}。只建立了一筆訂單 \\*
+nonce & \code{open/02-secure} & 總共送了 10 個 request，其中 2 個通過驗簽 & Redis 裡只有 2 筆 nonce。TTL 是 287 秒，也就是 5 分鐘減掉已經過去的時間 \\
+idempotency & \code{open/03-idem} & 同一個 key，20 個 request 同時送 & 1 個 200，19 個 409。只建立了一筆訂單 \\
+idempotency & \code{open/03-idem} & 同一個 key，內容不同 & 422 \code{IDEMPOTENCY_KEY_REUSED} \\
+rate limit & \code{open/03-idem} & 一個接入方連續送 50 次，上限是每 10 秒 30 次 & 30 個 200，20 個 429。另一個接入方不受影響 \\
+Webhook 去重 & \code{open/04-receiver} & 同一個 event 被送了兩次 & 第二次判斷是重複的，回 200，沒有再處理一次 \\*
+cache & \code{store/04-cache} & 停掉 Redis 之後查詢 & 成功，資料來自 DB，855.5 ms \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{20 個同時的 request，只有一個拿到位子。}這就是 \code{SetNX} 是 atomic 的效果。寫成「先查有沒有、沒有再寫」的話，這裡會建立 20 筆訂單。
+
+\textbf{沒有通過驗簽的 request 沒有寫進 Redis。}10 個 request 只留下 2 筆 nonce。用到 Redis 的檢查放在最後，沒有 secret 的人就沒辦法用垃圾資料把 Redis 塞滿。
+
+\textbf{TTL 會自己倒數。}nonce 的紀錄不需要有人去清，時間到了就消失。
+
+\textbf{計數是按接入方分開的。}key 裡有接入方的名稱，一個接入方用完額度，不影響另一個。
+
+\textbf{cache 的 Redis 停掉，request 仍然成功。}這是降級。nonce 和 idempotency 的程式在同樣的情況下寫的是回 503，選擇剛好相反。
+
+% ============================================================
+\blk{常見誤解}
+
+\myth{先用 \code{Get} 看有沒有，沒有再 \code{Set}，和 \code{SetNX} 是一樣的。}
+     {兩個指令之間，別的 request 可以插進來，兩個都會以為自己是第一個。\code{SetNX} 是一個指令。}
+
+\myth{Redis 是單一 thread，所以用它就不會有同時寫入的問題。}
+     {atomic 的是「一個指令」。程式自己把邏輯拆成兩個指令，中間還是有空隙。}
+
+\myth{pipeline 就是 transaction。}
+     {pipeline 只是把指令一次送出，減少網路的來回。別的 client 的指令可以穿插在中間。}
+
+\myth{\code{MULTI} 和 DB 的 transaction 一樣，失敗會 rollback。}
+     {其中一個指令失敗，其他的仍然會執行，不會復原。}
+
+\myth{拿到 Redis 的 lock，就保證只有自己在做。}
+     {TTL 到了它就釋放，不管做完了沒有。它減少重複的工作，不能當成正確性唯一的保證。}
+
+\myth{釋放 lock 就是把 key 刪掉。}
+     {要先確認它還是自己的。自己的 lock 過期之後，直接刪除會刪到別人的。}
+
+\myth{Redis 出問題的時候，一律放行，避免影響服務。}
+     {nonce 和 idempotency 放行會出錯。只有 cache 和 rate limit 適合放行。}
+
+\myth{資料寫進 Redis 就不會不見。}
+     {重啟、節點切換、記憶體滿了被刪除，都可能掉資料。重要的保證要有 DB 的 unique index。}
+
+\myth{所有的東西放在同一個 Redis 比較好管理。}
+     {cache 可以被刪，nonce 和 idempotency 的紀錄不行。兩種需要不同的 eviction policy，通常分開。}
+
+\myth{用 \code{KEYS} 找出某個前綴的所有 key 很方便。}
+     {它會掃過全部的 key，執行的時候所有的指令都在等。正式的環境用 \code{SCAN}。}
+
+% ============================================================
+\blk{延伸問答}
+
+\qa{為什麼這些狀態放 Redis，不放 DB？}
+   {它們的共通點是：每個 request 都要查、資料很小、過一段時間就沒有用了。Redis 快，而且有 TTL，不用另外寫程式清理。放 DB 也做得到，unique index 就是 DB 版的 \code{SetNX}，但是每個 request 多一次 DB 的寫入，還要定期刪除舊的資料。常見的分工是 Redis 處理絕大多數的情況，DB 當最後的保證。}
+
+\qa{rate limit 的 Redis 掛掉的時候放行，不會被利用嗎？}
+   {會少一層保護，所以後面還要有別的：service 自己的過載保護、DB 的 connection pool 上限。也可以退回每個 instance 自己在記憶體裡計數，數字不準，但還有個大概的上限。至於選放行還是拒絕，要看這個 rate limit 的目的：純粹保護資源的可以放行；用來計費、或是防止暴力嘗試密碼的，就要拒絕。}
+
+\qa{Redis 的 lock 和 DB 的 row lock 差在哪裡？}
+   {DB 的 lock 跟著 transaction 和連線：transaction 結束或連線斷了就釋放，持有的期間 DB 保證別人進不來。Redis 的 lock 只是一個有 TTL 的 key：它不知道持有的人還在不在，時間到了就釋放。所以 DB 的 lock 可以當成正確性的保證，Redis 的不行。Redis 的好處是可以鎖任何東西，不限於 DB 裡的 row，而且不占 DB 的連線。}
+
+\qa{lock 的 TTL 要設多長？}
+   {比正常做完的時間長很多，才不會做到一半過期；又不能太長，否則持有的人掛掉之後，別人要等很久。工作的時間不固定的話，持有的人可以在還沒做完的時候定期延長 TTL。不論怎麼設，被保護的操作都要經得起偶爾的重複。}
+
+\qa{可以用 Redis 當 message queue 嗎？}
+   {可以，但要知道它的保證。pub/sub 不保存訊息，沒有人在聽的時候訊息就沒了。list 可以當簡單的 queue，但是取出之後 process 掛掉，那一筆就不見了。stream 有 consumer group 和確認的機制，最接近真正的 message queue。不能掉的事件，仍然建議用 DB 的 outbox 加上專門的 message queue（\chref{ch:reliability}{11}）。}
+
+\qa{一個 request 要對 Redis 做好幾個操作，怎麼減少時間？}
+   {每一個操作都是一次網路的來回，通常比 Redis 執行指令本身的時間長。互相沒有關係的幾個指令，用 pipeline 一次送出。要依前一個的結果決定下一個的，寫成 Lua script，一次來回就做完。讀很多個 key 的時候用 \code{MGet}。}

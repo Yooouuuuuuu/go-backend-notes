@@ -1,0 +1,114 @@
+% main.tex -- 主檔
+%
+% 編譯方式（在 tex 資料夾裡）：
+%   latexmk -xelatex main.tex
+% 產生 main.pdf 之後，複製到專案根目錄並改名為 go-backend-notes.pdf。
+%
+% 內文字型預設是宋體。要改成黑體，把下面這一行的註解拿掉：
+% \def\bodyfamily{sans}
+
+\documentclass[11pt,a4paper,oneside,openany]{book}
+\input{preamble}
+
+\begin{document}
+
+% ---------- 封面 ----------
+% 整頁用 TikZ 畫在紙張上，座標的單位是 mm，原點在紙張的左上角，y 往下。
+% 三塊：上面的深色塊（標題）、中間的目次、下面的淺色帶（作者、專案、環境）。
+\begin{titlepage}
+\thispagestyle{empty}
+\begin{tikzpicture}[remember picture,overlay,shift={(current page.north west)},x=1mm,y=-1mm,
+  every node/.style={inner sep=0pt,outer sep=0pt,anchor=base west,font=\sffamily}]
+  % 上面的深色塊
+  \fill[accent] (0,0) rectangle (210,127);
+  \node[text=coverpale,font=\ttfamily\fontsize{9}{11}\selectfont] at (25,24) {\reponame};
+  \node[text=coverpale,font=\ttfamily\fontsize{9}{11}\selectfont,anchor=base east] at (185,24) {2026.12};
+  \node[text=white,font=\sffamily\bfseries\fontsize{66}{70}\selectfont] at (24,98) {Go 後端筆記};
+  \node[text=coverpale,font=\sffamily\fontsize{15}{20}\selectfont] at (25,112)
+    {runtime、API 設計、Kratos、MySQL 與 Redis};
+  % 中間的目次：每一列高 16.5mm
+  \foreach \k/\name/\desc in {
+      0/Cheat sheet/選擇表與實測數字,
+      1/Go/{GMP、goroutine 的等待、context、interface},
+      2/API/{設計、規格、簽名、idempotency、Webhook、可靠性},
+      3/用 Kratos 實作/{分層、request 的生命週期、錯誤處理、proto、安全},
+      4/資料層/{MySQL 的連線與寫入、慢的查詢、Redis}} {
+    \pgfmathsetmacro{\yy}{150+16.5*\k}
+    \draw[rulegray,line width=0.6pt] (25,\yy) -- (185,\yy);
+    \node[text=accent,font=\ttfamily\fontsize{20}{24}\selectfont] at (25,\yy+10.6) {\k};
+    \node[text=covertext,font=\sffamily\bfseries\fontsize{12.5}{16}\selectfont] at (39,\yy+10.6) {\name};
+    \node[text=muted,font=\sffamily\fontsize{9.75}{13}\selectfont] at (84,\yy+10.6) {\desc};
+  }
+  \draw[rulegray,line width=0.6pt] (25,232.5) -- (185,232.5);
+  % 下面的淺色帶
+  \fill[accentlight] (0,256) rectangle (210,297);
+  \draw[accent,line width=1.5pt] (0,256) -- (210,256);
+  \foreach \x/\lab in {25/作者,80.5/專案,136/實測環境} {
+    \node[text=muted,font=\sffamily\fontsize{9}{11}\selectfont] at (\x,267) {\lab};
+  }
+  \node[text=covertext,font=\sffamily\bfseries\fontsize{11.5}{14}\selectfont] at (25,274) {\notesauthor};
+  \node[anchor=north west,align=left,text=accent,font=\ttfamily\fontsize{9.75}{13.5}\selectfont] at (80.5,270.8)
+    {\href{https://\repopath}{github.com/\repoowner/}\\\href{https://\repopath}{\reponame}};
+  \node[anchor=north west,align=left,text=covertext,font=\sffamily\fontsize{9}{13.5}\selectfont] at (136,270.8)
+    {Go 1.27.3 / Kratos v2.9.2\\MySQL 8.4 / Redis 7\\20 個 logical CPU（WSL）};
+\end{tikzpicture}
+\end{titlepage}
+
+\frontmatter
+\pdfbookmark[0]{目錄}{toc}
+\tableofcontents
+
+\clearpage\pdfbookmark[0]{圖目錄}{lof}
+\listoffigures
+
+\input{chapters/front-howto}
+
+\mainmatter
+\setcounter{chapter}{-1}
+\input{chapters/00-cheatsheet}
+
+\part{Go}
+\input{chapters/01-gmp}
+\input{chapters/02-blocking}
+\input{chapters/03-context}
+\input{chapters/04-interface}
+
+\part{API}
+\input{chapters/05-api-design}
+\input{chapters/06-api-spec}
+\input{chapters/07-sign}
+\input{chapters/08-idem}
+\input{chapters/09-layers}
+\input{chapters/10-webhook}
+\input{chapters/11-reliability}
+
+\part{用 Kratos 實作}
+\input{chapters/12-kratos-layout}
+\input{chapters/13-kratos-request}
+\input{chapters/14-kratos-errors}
+\input{chapters/15-kratos-proto}
+\input{chapters/16-kratos-security}
+\input{chapters/17-kratos-webhook}
+
+\part{資料層}
+\input{chapters/18-mysql-pool}
+\input{chapters/19-mysql-write}
+\input{chapters/20-mysql-query}
+\input{chapters/21-redis-cache}
+\input{chapters/22-redis-other}
+
+% ---------- 附錄 ----------
+\appendix
+\titleformat{\chapter}[display]
+  {\sffamily\bfseries}
+  {\color{accent}\large 附錄 \thechapter}
+  {0.3em}
+  {\huge}
+  [\vspace{0.5em}{\color{accent}\titlerule[1.2pt]}]
+\renewcommand{\chaptermark}[1]{\markboth{附錄 \thechapter\quad #1}{}}
+\clearpage\phantomsection\addcontentsline{toc}{part}{附錄}
+\input{chapters/a1-index}
+\input{chapters/a2-env}
+\input{chapters/a3-kratos-v3}
+
+\end{document}

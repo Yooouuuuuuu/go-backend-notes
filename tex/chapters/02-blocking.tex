@@ -1,0 +1,412 @@
+\chapter{goroutine 的等待與 thread}
+\label{ch:blocking}
+
+\begin{gist}
+goroutine 停下來等東西的時候，thread 會不會跟著停，要看它等的是什麼。等的是 channel、lock、timer 或網路，就只有 goroutine 自己停下來，thread 馬上去跑別的 goroutine。blocking syscall 不一樣，例如直接讀寫檔案，或是透過 cgo 呼叫 C 的程式碼：thread 會跟著卡在 kernel 裡，runtime 只好把它的 P 交給另一個 thread，thread 的數量因此變多。
+
+所以同樣是一萬個 goroutine 在等，等網路時 thread 的數量幾乎不變，等 blocking syscall 卻會多出一萬個 thread。而 thread 超過一萬個，程式會直接 crash。
+\end{gist}
+
+% ============================================================
+\blk{原理}
+
+\section{三種等待}
+
+G 停下來等東西，可以分成三種情況。差別在 M 和 P 有沒有跟著被拖住。
+
+\begin{figbox}
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  >={Stealth[length=2.2mm,width=1.7mm]},
+  frame/.style={draw=rulegray,line width=0.6pt,rounded corners=3pt,minimum width=4.5cm,minimum height=4.1cm},
+  pbox/.style={draw=accent,line width=0.6pt,rounded corners=2.5pt,fill=accentlight,minimum width=3.8cm,minimum height=0.74cm,align=center},
+  mbox/.style={draw=muted,line width=0.6pt,rounded corners=2.5pt,fill=white,minimum width=3.8cm,minimum height=0.74cm,align=center},
+  wbox/.style={draw=muted,line width=0.6pt,rounded corners=2.5pt,fill=white,densely dashed,minimum width=3.8cm,minimum height=1.05cm},
+  g/.style={draw=accent,line width=0.5pt,fill=white,minimum size=0.46cm,inner sep=0pt,font=\sffamily\scriptsize},
+  ttl/.style={font=\sffamily\bfseries\footnotesize,text=accent},
+  lab/.style={font=\sffamily\scriptsize,text=muted,inner sep=1.5pt,align=left},
+]
+\foreach \i/\x in {1/2.25,2/7.0,3/11.75} { \node[frame] (F\i) at (\x,1.8) {}; }
+\node[ttl] at (2.25,3.55) {等 channel、lock、timer};
+\node[ttl] at (7.0,3.55) {等網路};
+\node[ttl] at (11.75,3.55) {blocking syscall、cgo};
+
+% 第一種
+\node[wbox] (W1) at (2.25,2.67) {};
+\node[g] at (0.85,2.67) {G};
+\node[lab,anchor=west] at (1.2,2.67) {掛在 channel 的\\等待清單上};
+\node[pbox] (P1) at (2.25,1.1) {\textbf{P}\quad 留在 M 手上};
+\node[mbox] (M1) at (2.25,0.22) {\textbf{M}\quad 去跑下一個 G};
+\draw[muted,line width=0.9pt] (P1.south) -- (M1.north);
+\draw[->,accent,line width=0.8pt] ($(P1.north)+(-1.4,0)$) -- ($(W1.south)+(-1.4,0)$);
+\node[lab,anchor=west] at (1.0,1.81) {G 離開 M};
+
+% 第二種
+\node[wbox] (W2) at (7.0,2.67) {};
+\node[g] at (5.6,2.67) {G};
+\node[lab,anchor=west] at (5.95,2.67) {停下來，fd 交給\\netpoller 看著};
+\node[pbox] (P2) at (7.0,1.1) {\textbf{P}\quad 留在 M 手上};
+\node[mbox] (M2) at (7.0,0.22) {\textbf{M}\quad 去跑下一個 G};
+\draw[muted,line width=0.9pt] (P2.south) -- (M2.north);
+\draw[->,accent,line width=0.8pt] ($(P2.north)+(-1.4,0)$) -- ($(W2.south)+(-1.4,0)$);
+\node[lab,anchor=west] at (5.75,1.81) {G 離開 M};
+
+% 第三種
+\node[wbox] (W3) at (11.75,2.67) {};
+\node[g] at (10.35,2.67) {G};
+\node[lab,anchor=west] at (10.7,2.67) {和原本的 \textbf{M} 一起\\卡在 kernel 裡};
+\node[pbox] (P3) at (11.75,1.1) {\textbf{P}\quad 被 sysmon 拿走};
+\node[mbox] (M3) at (11.75,0.22) {\textbf{另一個 M}\quad 接手這個 P};
+\draw[muted,line width=0.9pt] (P3.south) -- (M3.north);
+\draw[->,accent,line width=0.8pt,densely dashed] ($(W3.south)+(-1.4,0)$) -- ($(P3.north)+(-1.4,0)$);
+\node[lab,anchor=west] at (10.5,1.81) {P 離開原本的 M};
+\end{tikzpicture}
+\end{figbox}
+\figcaption[三種等待對 G、M、P 的影響]{前兩種只有 G 停下來。第三種連 M 也停下來，所以 P 改由另一個 M 使用。}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{1.5cm}LLL@{}}
+\toprule
+ & \hd{channel、lock、timer} & \hd{網路} & \hd{blocking syscall、cgo} \\
+\midrule
+\endhead
+G & 掛在它等的東西上（\code{_Gwaiting}） & 同左，另外由 netpoller 看著它的 fd & 留在 M 上（\code{_Gsyscall}） \\*
+M & 立刻去跑下一個 G & 立刻去跑下一個 G & 跟著卡在 kernel 裡 \\
+P & 留在 M 手上 & 留在 M 手上 & 卡得久就被拿走，交給別的 M \\
+thread & 不會變多 & 不會變多 & 變多，每個卡住的 G 占一個 \\*
+例子 & \code{<-ch}、\code{mu.Lock()}、\code{time.Sleep}、\code{select} & HTTP、gRPC、MySQL、Redis 的連線 & 讀寫一般的檔案、cgo、直接使用 \code{syscall} package \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+後端的 service 大部分時間都在第二種：等 DB、等 Redis、等別的 service 回應，全部是等網路。所以 goroutine 可以開到幾萬個，thread 還是只有幾十個。要小心的是第三種。
+
+\section{等 channel、lock、timer}
+
+這一種等待完全由 runtime 自己處理，不經過 kernel。以「從一個空的 channel 接收」為例，G 停下來的過程是：
+
+\begin{enumerate}
+  \item G 發現 channel 裡沒有資料，呼叫 runtime 的 \code{gopark}。
+  \item G 的狀態改成 \code{_Gwaiting}，並且被掛到這個 channel 的等待清單上。這時它不在任何 run queue 裡。
+  \item M 切換到 \code{g0}，執行 scheduler，照\chref{ch:gmp}{1}的順序找下一個 G 來跑。
+\end{enumerate}
+
+被叫醒的過程是：
+
+\begin{enumerate}
+  \item 另一個 G 把資料送進這個 channel，發現等待清單上有人。
+  \item 它呼叫 \code{goready}，把等待中的 G 改回 \code{_Grunnable}，放進「自己這個 P」的 \code{runnext}。
+  \item 等這個 P 排到它，它就從上次停下來的那一行繼續。
+\end{enumerate}
+
+整個過程只是改幾個欄位、切換一次 stack，OS 完全不知道有這件事。這是 channel 和 \code{sync.Mutex} 可以放心大量使用的原因。
+
+lock 和 timer 是同一套做法，只有掛的地方不同：
+
+\begin{itemize}
+  \item \textbf{lock。}\code{sync.Mutex} 搶不到的時候不會馬上停，會先空轉幾次，短時間內拿得到就不必停。真的要等，G 才被掛到這把 lock 的等待清單上，unlock 的那個 G 負責叫醒它。
+  \item \textbf{timer。}\code{time.Sleep} 會把到期的時間記在 P 的 timer 清單裡，然後停下來。scheduler 每次找下一個 G 時會順便檢查有沒有 timer 到期，到期就把對應的 G 叫醒。
+\end{itemize}
+
+在其他語言裡，等 lock 或 sleep 通常是整個 thread 被 OS 掛起來。在 Go 裡停下來的只是 G。
+
+\section{等網路：netpoller}
+
+如果每個等網路的 G 都占住一個 thread，一萬條連線就要一萬個 thread。Go 的做法是把「等」這件事集中交給 kernel 的事件通知機制：Linux 是 epoll，macOS 和 BSD 是 kqueue，Windows 是 IOCP。runtime 裡負責這件事的部分叫 netpoller。
+
+以 \code{conn.Read} 為例：
+
+\begin{enumerate}
+  \item Go 建立 socket 的時候，就把它設成 non-blocking，並且向 epoll 登記。
+  \item G 呼叫 \code{conn.Read}，runtime 直接做一次 \code{read} 這個 syscall。有資料就立刻回傳，流程結束。
+  \item 沒有資料時，因為是 non-blocking，kernel 不會讓 thread 停下來等，而是馬上回傳 \code{EAGAIN}，意思是「現在沒有，晚點再來」。
+  \item runtime 把這個 G 停下來，做法和上一節一樣是 \code{gopark}，並且記下「這個 fd 可以讀的時候要叫醒它」。M 和 P 去跑別的 G。
+  \item 資料到了，kernel 把這個 fd 標成就緒。
+  \item 有人去問 netpoller，拿到就緒的 fd，把對應的 G 改回 \code{_Grunnable}，放回 run queue。
+  \item G 被排到之後再做一次 \code{read}，這次讀得到資料。
+\end{enumerate}
+
+第 6 步「去問 netpoller」的有三個：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.6cm}L@{}}
+\toprule
+\hd{誰} & \hd{什麼時候問} \\
+\midrule
+\endhead
+正在找工作的 M & local queue 和 global queue 都沒有 G 的時候，問一次就走，不停下來等。這是\chref{ch:gmp}{1}「M 去哪裡找下一個 G」的第 4 步 \\*
+最後一個要去睡的 M & 所有的 P 都沒事做時，它直接停在 epoll 上等，有事件就被 kernel 叫醒。所以完全閒置的 service 不會空轉 \\*
+sysmon & 超過 10 ms 沒有人問過，它就問一次。避免所有的 P 都忙著跑純運算時，就緒的 G 一直沒人理 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+寫程式的人看到的是同步的寫法：一條連線開一個 goroutine，\code{Read} 沒有資料就「停」在那一行。底下實際上是一個 event loop，停的只有 goroutine，thread 一直在做別的事。不需要 callback，也不需要 async 與 await。
+
+代價是記憶體，不是 thread。一萬條閒置的連線就是一萬個停著的 G，每個至少有 2 KB 的 stack，再加上讀寫用的 buffer。
+
+netpoller 能處理的是 socket、pipe 這類「會通知什麼時候就緒」的 fd。一般的檔案不行，Linux 的 epoll 不接受它：對 kernel 來說，檔案隨時都可以讀寫，沒有「等它就緒」這回事。所以讀寫檔案走的是下一節的路。
+
+\section{blocking syscall：把 P 交出去}
+
+有些 syscall 會讓 thread 停在 kernel 裡，runtime 沒辦法把它變成「只停 G」。這時 M 和 G 一起卡住。如果連 P 也跟著卡住，就少了一個可以執行 Go 程式碼的名額，所以 runtime 會把 P 拿走，交給別的 M。這個動作叫 hand off。
+
+\begin{enumerate}
+  \item \textbf{進去之前先報備。}G 要做 syscall 之前，先呼叫 \code{entersyscall} 告訴 runtime。G 的狀態變成 \code{_Gsyscall}。這時 P 還掛在這個 M 名下，沒有交出去。
+  \item \textbf{很快就回來。}大部分的 syscall 幾微秒就結束。回來時呼叫 \code{exitsyscall}，發現 P 還在，直接繼續跑。這條路幾乎沒有額外的成本。
+  \item \textbf{卡住了。}sysmon 巡邏時發現這個 P 一直停在同一個 syscall 裡，就把 P 從 M 身上拿走。如果有 G 在等著被執行，就把 P 交給一個閒置的 M，沒有閒置的就新建一個；沒有 G 在等的話，P 先放回閒置清單。
+  \item \textbf{回來時 P 已經不在。}M 先試著拿回原本的 P，拿不到就找任何一個閒置的 P。都沒有的話，G 被放進 global queue，M 自己去睡。
+\end{enumerate}
+
+第 1 步不馬上交出 P，是因為絕大多數的 syscall 都很快。每次都交出去再拿回來，成本反而更高。
+
+第 3 步 sysmon 要等多久才動手，看當時的情況。這個 P 的 local queue 裡還有 G 在排隊，或是已經沒有其他空著的 P 可以用，它下一次巡邏就會拿走，最快是幾十微秒。到處都有空的 P 時就不急，最多等到 10 ms。這些條件是 runtime 原始碼裡的細節，不同版本之間可能不一樣。
+
+所以一個 Go 程式的 thread，可以分成四種：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.6cm}L@{}}
+\toprule
+\hd{thread 在做什麼} & \hd{數量} \\
+\midrule
+\endhead
+拿著 P，執行 Go 的程式碼 & 最多 \code{GOMAXPROCS} 個 \\*
+卡在 blocking syscall 或 cgo 裡 & 有幾個 G 卡住就有幾個，沒有上限，直到撞到 10000 \\*
+閒置，等著被重複使用 & 之前建立過、現在沒事做的 \\*
+sysmon 等少數特殊用途 & 固定的幾個 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{cgo 的呼叫也算這一類}
+
+cgo 是 Go 呼叫 C 程式碼的機制。在 Go 的檔案裡寫 \code{import "C"}，就可以呼叫 C 的 function。會用到它的地方，主要是用 C 寫成的函式庫，例如 SQLite 的 driver、一部分影像處理與壓縮的函式庫。
+
+C 的程式碼在跑的時候，runtime 看不到裡面，也沒辦法搶佔它。所以每一次 cgo 呼叫都被當成一次 syscall 處理：進去之前先報備，卡得久 P 就被拿走。一個要跑 1 秒的 C function，會占住一個 thread 整整 1 秒。
+
+另外，cgo 每次呼叫都有固定的額外成本，要切換 stack、通知 scheduler，比一般的 Go function call 貴很多。不適合在很緊的迴圈裡一次一次地呼叫。
+
+DNS 查詢是容易忽略的例子。Go 在 Unix 系統上有兩種解析的方式：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}LL@{}}
+\toprule
+\hd{resolver} & \hd{怎麼做} & \hd{等待時占用什麼} \\
+\midrule
+\endhead
+純 Go 的版本 & 自己送出 DNS 的封包 & 走網路 I/O，只占一個 goroutine \\*
+cgo 的版本 & 呼叫 C 函式庫的 \code{getaddrinfo} & 占一個 thread \\
+\bottomrule
+\end{xltabular}
+\tblnote{預設用純 Go 的版本，除非系統的設定用到它不支援的功能。要強制指定，把環境變數 \code{GODEBUG} 設成 \code{netdns=go} 或 \code{netdns=cgo}。}
+\end{tbl}
+
+\section{sysmon 做的事}
+
+sysmon 是 runtime 啟動時建立的一個 thread。它不需要 P，也不執行任何 G，只做巡邏。所有的 P 都被占滿的時候它照樣能工作，所以搶佔才能交給它負責。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.8cm}P{5.6cm}L@{}}
+\toprule
+\hd{工作} & \hd{條件} & \hd{用途} \\
+\midrule
+\endhead
+搶佔 & 同一個 G 在 P 上連續跑超過 10 ms & 不讓一個 G 一直占著 P（\chref{ch:gmp}{1}） \\*
+收回 P & P 一直停在同一個 syscall 裡 & 讓其他的 G 有 P 可以用 \\*
+問 netpoller & 超過 10 ms 沒有人問過 & 避免就緒的 G 沒人處理 \\*
+強制 GC & 超過 2 分鐘沒有做過 GC & 確保記憶體有機會被回收 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+巡邏的間隔不是固定的。一開始是每 20 µs 一次；連續一段時間都沒事做，間隔就開始加倍，最長 10 ms。所有的 P 都閒置時，它會停下來睡，有工作再被叫醒。
+
+這也解釋了\chref{ch:gmp}{1}的一個數字：time slice 的門檻是 10 ms，實測卻是 16 到 20 ms。sysmon 不是計時器，它要在巡邏時連續兩次看到同一個 G 還在跑，才會動手，而巡邏的間隔本身最長就有 10 ms。
+
+\section{thread 的上限與對策}
+
+runtime 最多允許 10000 個 thread。超過的時候不是回傳 error，而是整個程式直接結束，訊息是 \code{runtime: program exceeds 10000-thread limit} 和 \code{fatal error: thread exhaustion}。
+
+這個上限可以用 \code{debug.SetMaxThreads} 調高，但那只是把問題往後延。每個 thread 都有自己的 stack 和 kernel 裡的資料結構，數量多了之後，OS 光是切換 thread 就會把效能拖垮。
+
+還有一個性質：thread 的數量衝高之後不會自己降回來。卡住的 syscall 結束後，多出來的 M 會留在閒置清單裡等下次使用，不會還給 OS。這一點在「實測」的補充裡確認過。
+
+對策都是同一個方向：限制「同時」在做 blocking 操作的 G 的數量。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}L@{}}
+\toprule
+\hd{做法} & \hd{說明} \\
+\midrule
+\endhead
+worker pool & 固定開 N 個 G 專門做 blocking 的工作，其他的 G 把工作丟進 channel 給它們 \\*
+semaphore & 用容量是 N 的 channel 當名額，拿到名額才能做。也可以用 \code{errgroup.SetLimit} 或 \code{golang.org/x/sync/semaphore} \\*
+改走網路 I/O & 有純 Go 的實作就不要用 cgo 的版本，例如 DNS 的 resolver \\*
+監控 & 上線後固定看 thread 的數量，突然變多就是有東西在做 blocking 的操作 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+用 channel 做 semaphore 的寫法：
+
+\begin{codego}
+sem := make(chan struct{}, 16) // 同時最多 16 個
+
+for _, path := range paths {
+    sem <- struct{}{} // 拿一個名額，滿了就停在這一行
+    go func() {
+        defer func() { <-sem }() // 做完把名額還回去
+        process(path)            // 裡面有 blocking syscall
+    }()
+}
+\end{codego}
+
+名額滿的時候，G 是停在 \code{sem <- struct{}{}} 這一行。這是等 channel，只有 G 停下來，不占 thread。等於把「thread 在 kernel 裡等」換成「G 在 runtime 裡等」。
+
+要知道現在有幾個 thread，Linux 上可以直接數：
+
+\begin{codesh}
+ls /proc/<pid>/task | wc -l    # 這個 process 現在有幾個 thread
+\end{codesh}
+
+在程式裡可以用 \code{pprof.Lookup("threadcreate").Count()}，它回傳的是累計建立過的 thread 數。因為 thread 不會被還給 OS，這個數字通常就等於現在的數量。
+
+\section{LockOSThread：把 G 綁在一個 thread 上}
+
+\chref{ch:gmp}{1}說 G 每次被排到，都可能在不同的 thread 上。少數情況需要固定在同一個 thread，這時用 \code{runtime.LockOSThread()}。呼叫之後，這個 G 只在目前的 thread 上跑，這個 thread 也只跑這個 G，直到呼叫 \code{runtime.UnlockOSThread()}。
+
+需要它的情況：
+
+\begin{itemize}
+  \item GUI 的函式庫要求所有的呼叫都來自同一個 thread，例如 OpenGL，以及 macOS 的視窗系統。
+  \item C 的函式庫把狀態存在 thread-local 的變數裡。
+  \item Linux 的 namespace 相關操作（\code{setns}、\code{unshare}）只影響呼叫它的那個 thread。
+\end{itemize}
+
+代價是切換變貴：被綁住的 G 每次輪到，都要把 P 交接給那一個特定的 thread。另外，G 結束時如果還沒有 unlock，那個 thread 會被直接結束，不會回到閒置清單。一般的後端 service 用不到這個 function。
+
+\section{怎麼看出一個 G 在等什麼}
+
+pprof 的 goroutine profile（\code{/debug/pprof/goroutine?debug=2}），以及程式 panic 時印出來的 stack，每個 G 的第一行都會寫出它的狀態，例如 \code{goroutine 28 [IO wait]}。從括號裡的文字可以看出是哪一種等待。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{6.6cm}LP{2.4cm}@{}}
+\toprule
+\hd{括號裡的文字} & \hd{意思} & \hd{哪一種} \\
+\midrule
+\endhead
+\code{chan receive}、\code{chan send}、\code{select} & 等 channel & 第一種 \\*
+\code{sync.Mutex.Lock}、\code{sync.RWMutex.RLock}、\code{sync.WaitGroup.Wait}、\code{sync.Cond.Wait} & 等 lock 或其他同步用的物件 & 第一種 \\
+\code{sleep} & \code{time.Sleep} & 第一種 \\
+\code{IO wait} & 等網路或 pipe，由 netpoller 看著 & 第二種 \\
+\code{syscall} & 在 syscall 或 cgo 裡 & 第三種 \\*
+\code{running}、\code{runnable} & 正在跑、在 queue 裡排隊 & 不是等待 \\
+\bottomrule
+\end{xltabular}
+\tblnote{這些文字在不同的 Go 版本之間調整過。}
+\end{tbl}
+
+同一種狀態的 G 很多，而且數量一直增加，就是線索。一大堆 \code{chan receive} 停在同一行，多半是 leak；一大堆 \code{syscall}，就是 thread 變多的原因。
+
+Go 1.27 起，\code{runtime/pprof} 多了一個 \code{goroutineleak} profile，HTTP 的路徑是 \code{/debug/pprof/goroutineleak}，會直接列出不可能再被叫醒的 G。它是靠 GC 判斷「還有沒有人拿得到這個 G 在等的東西」，所以如果那個 channel 或 lock 還能從全域變數，或是其他還會執行的 G 找到，就偵測不出來。
+
+% ============================================================
+\blk{實測}
+
+環境是 20 個 logical CPU、Go 1.27.3。程式是 \code{gmp/05-blocking/main.go}，只能在 Linux 和 macOS 上執行。它開 200 個 G，用三種方式讓它們停下來等，1 秒後印出 G 和 thread 的數量。thread 的數量用 \code{pprof.Lookup("threadcreate").Count()} 取得。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{1.6cm}LP{2.6cm}P{2.6cm}@{}}
+\toprule
+\hd{模式} & \hd{每個 G 做的事} & \hd{啟動前的 thread} & \hd{1 秒後的 thread} \\
+\midrule
+\endhead
+\code{chan} & 從一個永遠沒有資料的 channel 接收 & 7 & 7 \\*
+\code{net} & 在本機建立 200 條 TCP 連線，兩端各開一個 G 呼叫 \code{Read} & 7 & 8 \\*
+\code{syscall} & 對同一個 pipe 直接呼叫 \code{syscall.Read} & 7 & 205 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{等 channel 不需要 thread。}200 個 G 全部停在 channel 上，thread 一個都沒有增加。
+
+\textbf{等網路也不需要。}這個模式總共有 402 個 G：200 條連線的兩端各一個，加上 \code{main} 和負責 accept 的那一個。其中 400 個在等資料，thread 只從 7 個變成 8 個。
+
+\textbf{blocking syscall 一個 G 占一個 thread。}thread 從 7 個變成 205 個，多了 198 個，幾乎是一對一。少的那 2 個，推測是啟動時就存在、當時閒置的 thread 被拿來用了，沒有確認。
+
+\textbf{這個實驗刻意繞過了 netpoller。}pipe 本來是 netpoller 可以處理的 fd。程式用 \code{syscall.Pipe} 和 \code{syscall.Read} 直接呼叫 kernel，runtime 沒有機會把它設成 non-blocking，thread 才會卡住。平常用 \code{os} package 建立的 pipe 不會這樣，見下表的第一列。
+
+\textbf{另外確認的四件事。}下面的行為是用另外寫的小程式確認的。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}P{5.6cm}L@{}}
+\toprule
+\hd{確認的事} & \hd{做法} & \hd{結果} \\
+\midrule
+\endhead
+\code{os} package 的 pipe 走 netpoller & 用 \code{os.Pipe} 建立 200 個 pipe，各開一個 G 呼叫 \code{Read} & thread 的數量沒有增加，G 的狀態是 \code{IO wait} \\*
+thread 不會自己降回來 & 200 個 G 卡在 \code{syscall.Read}，thread 多出將近 200 個；接著寫入資料，讓它們全部結束 & 過了 10 秒，再手動做一次 GC，\code{/proc/self/task} 底下的 thread 一個都沒有減少 \\*
+超過上限的結果 & 用 \code{debug.SetMaxThreads(40)} 把上限調低，開 100 個卡住的 G & 程式直接結束，印出 \code{runtime: program exceeds 40-thread limit} 和 \code{fatal error: thread exhaustion} \\*
+goroutine dump 裡的狀態 & 讓 G 分別停在各種等待上，印出 goroutine profile & 就是上一節那張表的內容 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\code{gmp/00-runtime} 的第 4 段示範了 \code{LockOSThread}：一個 G 反覆睡了又醒 2000 次，記下自己在幾個不同的 thread 上跑過。沒有綁定時，它在好幾個不同的 thread 上跑過；綁定之後只有 1 個。
+
+% ============================================================
+\blk{常見誤解}
+
+\myth{G 在等的時候，M 會留著這個 G，把 P 讓給別人。}
+     {這只發生在 blocking syscall 和 cgo。等 channel、lock、timer、網路的時候剛好相反：G 離開 M，M 帶著 P 去跑別的 G。}
+
+\myth{一條連線開一個 goroutine，一萬條連線就要一萬個 thread。}
+     {等網路的 G 不占 thread。實測 200 條連線、400 個在等的 G，thread 只多了 1 個。}
+
+\myth{所有的 I/O 都由 netpoller 處理。}
+     {netpoller 只處理 socket、pipe 這類 fd。讀寫一般的檔案，以及 cgo 的呼叫，thread 都會跟著等。}
+
+\myth{只要進了 syscall，P 就會被交出去。}
+     {大部分的 syscall 幾微秒就回來，P 一直留在 M 身上。被 sysmon 發現卡住了，P 才會被拿走。}
+
+\myth{thread 變多，是因為 goroutine 開太多。}
+     {和 G 的數量無關。\chref{ch:gmp}{1}的實測是 10 萬個 G 只有 22 個 thread。thread 變多，是因為有 G 卡在 blocking syscall 或 cgo 裡。}
+
+\myth{thread 太多的時候，runtime 會回傳 error，或是自動讓後面的排隊。}
+     {超過 10000 個，程式直接結束。要自己限制同時做 blocking 操作的 G 的數量。}
+
+\myth{把 \code{GOMAXPROCS} 調大，可以解決 blocking syscall 的問題。}
+     {P 本來就會自動交給別的 M，P 不是瓶頸。調大之後 thread 一個也不會少。}
+
+\myth{等 lock 或 \code{time.Sleep} 的時候，thread 會被 OS 掛起來。}
+     {停下來的是 G。thread 馬上去跑別的 G，有 lock 可以拿或時間到了，G 再被放回 queue。}
+
+\myth{sysmon 是一個特殊的 goroutine。}
+     {它是一個獨立的 thread，不需要 P，也不是 G。所以所有的 P 都被占滿時，它還是能做搶佔。}
+
+\myth{卡住的 syscall 結束之後，多出來的 thread 會被回收。}
+     {它們留在閒置清單裡等下次使用。實測 syscall 全部結束 10 秒後，thread 的數量完全沒有變。}
+
+% ============================================================
+\blk{延伸問答}
+
+\qa{為什麼 Go 寫網路程式可以用同步的寫法，不需要 async 與 await？}
+   {因為 netpoller 把「等」藏在 runtime 裡面。\code{Read} 沒有資料時，停下來的只有 goroutine，thread 去跑別的 goroutine；資料到了，runtime 再把它放回 queue。對寫程式的人來說，就是一行會等的 function call。}
+
+\qa{讀寫檔案會不會把 thread 用光？}
+   {一般不會。本機磁碟的讀寫通常很快就回來，走的是「很快就回來」那條路，P 不會被拿走，也不會多開 thread。要小心的是慢的檔案系統（例如透過網路掛載的磁碟）、大量的 \code{fsync}，以及同時有非常多 G 在做檔案 I/O 的情況。}
+
+\qa{worker pool 該開多少個 G？}
+   {看工作的性質。做 blocking 操作的 pool，數量要看後面的資源承受得了多少並發，例如磁碟或對方的 service，通常是幾十到幾百。做純運算的 pool，開到 \code{GOMAXPROCS} 個就夠了，再多也不會更快。}
+
+\qa{所有的 P 都在跑純運算的時候，已經送到的網路資料多久才會被處理？}
+   {分成兩段。第一段是有人去問 netpoller：P 全部在忙的時候，要等 sysmon 來問，最多大約 10 ms。第二段是 G 被放回 queue 之後還要等到有 P：這是\chref{ch:gmp}{1}說的 scheduling latency，P 全滿時大約是一個 time slice。}
+
+\qa{HTTP 的 handler 裡呼叫 cgo 的函式庫，要注意什麼？}
+   {三件事。每個正在進行的呼叫占一個 thread，所以要用 semaphore 限制同時進行的數量。C 的程式碼不看 context，也不能被搶佔，timeout 對它沒有作用，只能等它自己結束。每次呼叫有固定的成本，盡量把多次小的呼叫合併成一次。}
+
+\qa{G 等網路的時候停在那裡，連線的 timeout 是怎麼做到的？}
+   {靠 timer。對連線設定 deadline 之後，runtime 會替這個 fd 掛一個 timer；時間到了資料還沒來，就把等待中的 G 叫醒，\code{Read} 回傳一個 timeout 的 error。context 的 timeout 最後也是變成這種 deadline，或是直接把連線關掉，讓等待中的 G 醒過來，見\chref{ch:context}{3}。}
+
+\qa{怎麼判斷 thread 變多是不是問題？}
+   {看它會不會繼續增加。啟動後多出十幾個是正常的，\code{GOMAXPROCS} 是 20 的機器，平常有二三十個 thread 很常見。跟著流量一起往上、而且不會停，才是有 G 卡在 blocking 的操作裡。這時用 goroutine profile 找出狀態是 \code{syscall} 的 G，看它們停在哪一行。}

@@ -1,0 +1,309 @@
+\chapter{MySQL：查詢變慢的時候}
+\label{ch:mysql-query}
+
+\begin{gist}
+處理慢的查詢有固定的順序：先用 slow query log 找出是哪一個 SQL，再用 \code{EXPLAIN} 看 MySQL 打算怎麼執行它，然後改 index 或改 SQL 的寫法，最後再看一次 \code{EXPLAIN} 確認。
+
+大部分的問題是同一種：MySQL 為了找出幾筆資料，掃過了很多不需要的 row。index 的作用就是讓它直接找到要的 row。所以重點是看懂 \code{EXPLAIN} 的 \code{type}、\code{key}、\code{rows}、\code{Extra} 這四欄，以及知道哪些寫法會讓 index 用不上。
+\end{gist}
+
+% ============================================================
+\blk{原理}
+
+\section{先找出是哪一個查詢}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.4cm}L@{}}
+\toprule
+\hd{工具} & \hd{看得到什麼} \\
+\midrule
+\endhead
+slow query log & 執行時間超過門檻的 SQL，連同花的時間、掃過的 row 數、回傳的 row 數。門檻是 \code{long_query_time}，預設 10 秒，實務上會調到 1 秒以下 \\*
+\code*{SHOW PROCESSLIST} & 現在正在執行的查詢，以及每個已經執行了多久 \\*
+\code{performance_schema} 的統計 & 把參數不同、形狀相同的 SQL 歸成一類，列出每一類的次數和總時間 \\*
+service 這邊的 log 和 tracing & 哪一個 API、哪一個 repo 的 method 慢 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+要找的不只是單次最慢的。一個 50 ms 的查詢每秒執行一千次，比一個 5 秒的查詢每小時執行一次嚴重得多。所以要看「次數乘以時間」。
+
+slow query log 裡，「掃過的 row 數」遠大於「回傳的 row 數」，就是缺少合適的 index 的訊號。
+
+\section{index 的結構}
+
+InnoDB 的 index 是 B+tree：一棵排序好的樹，從根往下走幾層就能找到指定的值，也能從某個值開始依序往後讀。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.4cm}LL@{}}
+\toprule
+ & \hd{primary key 的 index} & \hd{其他的 index} \\
+\midrule
+\endhead
+名稱 & clustered index & secondary index \\*
+樹的最底層放什麼 & 整個 row 的資料 & 這個 index 的欄位，加上 primary key 的值 \\*
+一張 table 有幾個 & 一個。資料就是照它的順序存放的 & 可以有很多個 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\begin{figbox}
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  >={Stealth[length=2.2mm,width=1.7mm]},
+  bx/.style={draw=accent,line width=0.6pt,rounded corners=2.5pt,fill=white,minimum width=3.6cm,minimum height=1.15cm,align=center,inner sep=2pt},
+  hl/.style={bx,fill=accentlight},
+  lab/.style={font=\sffamily\scriptsize,text=muted,inner sep=2pt,align=center},
+]
+\node[bx] (Q) at (0,0)    {\textbf{查詢}\\{\scriptsize \texttt{WHERE name = 'alice'}}};
+\node[hl] (S) at (4.9,0)  {\textbf{secondary index}\\{\scriptsize name → primary key}};
+\node[hl] (C) at (9.8,0)  {\textbf{clustered index}\\{\scriptsize primary key → 整個 row}};
+\draw[->,accent,line width=0.9pt] (Q.east) -- (S.west);
+\draw[->,accent,line width=0.9pt] (S.east) -- (C.west);
+\node[lab,anchor=north] at (4.9,-0.68) {第一次查找：拿到 id};
+\node[lab,anchor=north] at (9.8,-0.68) {第二次查找：用 id 拿到其他的欄位};
+\end{tikzpicture}
+\end{figbox}
+\figcaption[secondary index 與 clustered index]{用 secondary index 查詢要找兩次。需要的欄位都在 index 裡的話，第二次可以省掉。}
+
+用 secondary index 查詢的時候，先在它的樹裡找到 primary key，再回到 clustered index 把整個 row 拿出來。第二步在每一個符合的 row 都要做一次。符合的 row 很多的時候，這一步就是主要的成本。
+
+由此可以得到兩個結論。primary key 要短：每個 secondary index 都存著它。primary key 最好是遞增的：新的資料接在最後面；用隨機的值，新的資料會插在中間，造成資料頁不斷被拆開。
+
+\section{composite index 與最左邊的欄位}
+
+一個 index 可以包含好幾個欄位，例如 \code*{(app_id, status, created_at)}。它的排序方式是：先照第一個欄位排，第一個相同的再照第二個排，以此類推。和電話簿先照姓、再照名排序是一樣的。
+
+所以能不能用上，要看條件有沒有從最左邊的欄位開始：
+
+\begin{tbl}[index 是 \code*{(app_id, status, created_at)}]
+\begin{xltabular}{\linewidth}{@{}P{7.4cm}L@{}}
+\toprule
+\hd{\code{WHERE} 的條件} & \hd{用得上嗎} \\
+\midrule
+\endhead
+\code*{app_id = ?} & 可以 \\*
+\code*{app_id = ? AND status = ?} & 可以，兩個欄位都用上 \\
+\code*{app_id = ? AND status = ? AND created_at > ?} & 可以，三個都用上 \\
+\code*{status = ?} & 不行。沒有最左邊的欄位 \\
+\code*{app_id = ? AND created_at > ?} & 只用上 \code{app_id}。中間跳過了 \code{status} \\*
+\code*{app_id = ? AND status > ? AND created_at = ?} & 用上前兩個。範圍條件之後的欄位不能再用來定位 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+排欄位順序的原則：用等號比較的欄位放前面，範圍條件和排序用的欄位放最後。
+
+index 本身是排序好的，所以 \code*{ORDER BY} 的欄位如果剛好接在等號條件的欄位後面，MySQL 可以直接照 index 的順序讀，不用另外排序。上面的 index 對 \code*{WHERE app_id = ? AND status = ? ORDER BY created_at} 就是這種情況。
+
+\section{covering index}
+
+查詢需要的欄位全部都在 index 裡的時候，MySQL 只讀 index 就夠了，不用回到 clustered index。這叫 covering index，\code{EXPLAIN} 的 \code{Extra} 會顯示 \code*{Using index}。
+
+\begin{codeout}
+-- index 是 (app_id, status, created_at)
+
+-- 只讀 index：要的欄位都在 index 裡（id 是 primary key，每個 index 都帶著）
+SELECT id, created_at FROM orders WHERE app_id = 7 AND status = 'paid';
+
+-- 要回到 clustered index：amount 不在 index 裡
+SELECT id, amount FROM orders WHERE app_id = 7 AND status = 'paid';
+\end{codeout}
+
+這也是不要寫 \code*{SELECT *} 的理由之一：它一定要把整個 row 拿出來，covering index 就沒有機會了。
+
+\section{讓 index 用不上的寫法}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}P{5.6cm}L@{}}
+\toprule
+\hd{情況} & \hd{例子} & \hd{改法} \\
+\midrule
+\endhead
+在欄位外面套 function 或做運算 & \code*{WHERE DATE(created_at) = '2026-11-01'} & 改成範圍：\code*{created_at >= ... AND created_at < ...} \\*
+型別不一致，發生隱式的轉型 & 欄位是字串，卻寫 \code*{WHERE phone = 912345678} & 傳入和欄位相同型別的值 \\
+\code{LIKE} 的開頭是萬用字元 & \texttt{WHERE name LIKE '\%son'} & 開頭固定的 \texttt{LIKE 'jo\%'} 可以用 index。要搜尋中間的字，用全文檢索 \\
+\code{OR} 的其中一邊沒有 index & \code*{WHERE a = ? OR b = ?}，只有 \code{a} 有 index & 兩邊都建 index，或是拆成兩個查詢再合併 \\*
+符合的 row 太多 & \code*{WHERE status = 'done'}，而九成的資料都是 \code{done} & MySQL 判斷直接掃整張 table 比較快。這種欄位單獨建 index 沒有用，要和其他欄位組成 composite index \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+第二種在 Go 裡很容易發生：欄位是 \code{VARCHAR}，程式傳進去的是整數。SQL 可以執行、結果也正確，只是每個 row 都要轉型之後才能比較，index 就用不上了。
+
+\section{\code{EXPLAIN} 怎麼讀}
+
+在 SQL 前面加上 \code{EXPLAIN}，MySQL 會回報它打算怎麼執行，而不真的執行。
+
+\begin{codeout}
+EXPLAIN SELECT id, amount FROM orders WHERE app_id = 7 AND status = 'paid';
+\end{codeout}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.6cm}L@{}}
+\toprule
+\hd{欄位} & \hd{看什麼} \\
+\midrule
+\endhead
+\code{type} & 怎麼找到 row。由好到壞是 \code{const}、\code{eq_ref}、\code{ref}、\code{range}、\code{index}、\code{ALL} \\*
+\code{possible_keys} & 有哪些 index 可以考慮 \\
+\code{key} & 實際選了哪一個。\code{NULL} 表示沒有用 index \\
+\code{key_len} & 用了 index 的多少個 byte。用來判斷 composite index 用上了幾個欄位 \\
+\code{rows} & 估計要掃過多少 row。這是估計值 \\
+\code{filtered} & 掃過的 row 裡，估計有百分之多少符合其他的條件 \\*
+\code{Extra} & 額外的資訊，見下面的表 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\begin{tbl}[\code{type} 的值]
+\begin{xltabular}{\linewidth}{@{}P{1.8cm}L@{}}
+\toprule
+\hd{值} & \hd{意思} \\
+\midrule
+\endhead
+\code{const} & 用 primary key 或 unique index 的等號條件，最多只有一筆 \\*
+\code{eq_ref} & \code{JOIN} 的時候，對前一張 table 的每一筆，用 primary key 或 unique index 在這張 table 找到剛好一筆 \\
+\code{ref} & 用一般的 index 做等號比較，可能有好幾筆 \\
+\code{range} & 用 index 找一個範圍，例如 \code{>}、\code{BETWEEN}、\code{IN} \\
+\code{index} & 把整個 index 從頭讀到尾。比 \code{ALL} 好一點，因為 index 比較小 \\*
+\code{ALL} & 掃整張 table \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\begin{tbl}[\code{Extra} 常見的值]
+\begin{xltabular}{\linewidth}{@{}P{4.4cm}L@{}}
+\toprule
+\hd{值} & \hd{意思} \\
+\midrule
+\endhead
+\code*{Using index} & covering index，只讀 index 就夠了。好 \\*
+\code*{Using index condition} & 一部分的條件在讀 index 的時候就先過濾，減少回 clustered index 的次數 \\
+\code*{Using where} & 拿到 row 之後，還要再用其他的條件過濾 \\
+\code*{Using filesort} & 要另外排序，沒辦法照 index 的順序讀。資料多的時候很慢 \\*
+\code*{Using temporary} & 要建立暫時的 table，常見於 \code*{GROUP BY} 和 \code{DISTINCT}。通常要處理 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+讀的順序：先看 \code{type} 是不是 \code{ALL}；再看 \code{key} 是不是預期的那個 index；再看 \code{rows} 和實際回傳的筆數差多少；最後看 \code{Extra} 有沒有 \code*{Using filesort} 或 \code*{Using temporary}。
+
+\code{EXPLAIN} 給的是估計。\code*{EXPLAIN ANALYZE} 會真的執行這個查詢，然後列出每一步實際花的時間和實際的 row 數，可以用來比對估計準不準。因為它會真的執行，對很慢的查詢、或是會改資料的 SQL 要小心。
+
+\section{常見的情況}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.2cm}LL@{}}
+\toprule
+\hd{情況} & \hd{原因} & \hd{處理} \\
+\midrule
+\endhead
+\code{type} 是 \code{ALL} & 條件的欄位沒有 index，或是寫法讓 index 用不上 & 建立 index，或是改寫條件 \\*
+\code*{Using filesort} & 排序的欄位不在用到的 index 裡 & 把排序的欄位加到 composite index 的最後面 \\
+頁數越後面越慢 & \code*{LIMIT 20 OFFSET 100000} 要先讀過前面的十萬筆再丟掉 & 改成用上一頁最後一筆的值當條件（\chref{ch:api-design}{5}的 cursor） \\
+一個 API 送出幾十個查詢 & 先查出一個清單，再對每一筆各查一次 & 改成一個用 \code{IN} 的查詢，或是 \code{JOIN} \\
+\code*{COUNT(*)} 很慢 & InnoDB 沒有存總筆數，要實際數過 & 不要每一頁都算總數；需要的話另外維護一個計數 \\*
+回傳的資料很大 & \code*{SELECT *} 帶出了用不到的大欄位 & 只選需要的欄位 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+第四種叫 N+1 問題，用 ORM 的時候特別容易發生，因為每一次查詢藏在一個看起來很普通的 method 後面。打開 ORM 的 SQL log，數一下一個 request 送出了幾個查詢。
+
+\section{index 的代價}
+
+\begin{itemize}
+  \item 每一次新增、修改、刪除，都要同時更新所有相關的 index。index 越多，寫入越慢。
+  \item index 占空間，也占記憶體裡的 buffer pool。
+  \item 選項多了，MySQL 選錯的機會也多。
+\end{itemize}
+
+所以 index 是照查詢建立的，不是照欄位建立的。先列出這張 table 實際有哪些查詢，再決定需要哪幾個 index。\code*{(a, b)} 已經涵蓋了只查 \code{a} 的情況，不用另外再建一個只有 \code{a} 的 index。
+
+\section{MySQL 選錯 index 的時候}
+
+MySQL 用統計資訊估計每一種做法要掃多少 row，選估計成本最低的。統計資訊是抽樣得來的，資料大量變動之後可能不準，它就可能選錯。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.4cm}L@{}}
+\toprule
+\hd{做法} & \hd{說明} \\
+\midrule
+\endhead
+\code*{ANALYZE TABLE} & 重新收集這張 table 的統計資訊。先試這個 \\*
+調整 index & 選錯常常是因為兩個 index 都不夠好。建立一個更貼近查詢的 composite index，問題通常就消失了 \\*
+\code*{FORCE INDEX} 或 optimizer hint & 在 SQL 裡指定要用哪個 index。這是最後的手段：資料的分布變了之後，寫死的選擇可能變成錯的 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+MySQL 每一次執行查詢，都會重新決定執行計畫，沒有長期保存、讓不同的連線共用的 plan cache。所以它沒有 SQL Server 那種「第一次的參數決定了計畫，之後的參數不適用」的問題，也沒有對應 \code{RECOMPILE} 的東西。在 MySQL 上，同一個 SQL 時快時慢，通常要往別的方向找：參數不同造成符合的 row 數差很多、統計資訊不準、在等 lock、或是資料剛好不在記憶體裡。
+
+\section{從 service 這邊判斷}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{6.2cm}L@{}}
+\toprule
+\hd{看到的現象} & \hd{比較可能的原因} \\
+\midrule
+\endhead
+API 變慢，pool 的 \code{WaitCount} 上升，MySQL 的 CPU 很高 & 有慢的查詢。查 slow query log \\*
+API 變慢，\code{WaitCount} 上升，MySQL 很閒 & pool 太小，或是有地方沒有傳 ctx、連線沒有歸還（\chref{ch:mysql-pool}{18}） \\
+API 變慢，MySQL 的 CPU 不高，但很多查詢在等 & 在等 row lock。有很長的 transaction（\chref{ch:mysql-write}{19}） \\
+只有某幾個參數慢 & 那幾個值符合的 row 特別多 \\*
+剛部署完的幾分鐘慢 & pool 還沒有連線，cache 是空的（\chref{ch:redis-cache}{21}） \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+% ============================================================
+\blk{常見誤解}
+
+\myth{查詢慢，就幫 \code{WHERE} 裡的每個欄位各建一個 index。}
+     {MySQL 一次查詢通常只用一張 table 的一個 index。好幾個條件要建立一個 composite index，而且欄位的順序有關係。}
+
+\myth{有建 index，查詢就會用到。}
+     {在欄位外面套 function、型別不一致、\code{LIKE} 的開頭是萬用字元，都會讓它用不上。要看 \code{EXPLAIN} 的 \code{key} 確認。}
+
+\myth{index 越多越好。}
+     {每一次寫入都要更新所有的 index。它是照查詢建立的，用不到的要刪掉。}
+
+\myth{composite index 的欄位順序不重要。}
+     {它是照欄位的順序排序的。條件沒有包含最左邊的欄位，就用不上。}
+
+\myth{\code{EXPLAIN} 的 \code{rows} 是實際掃過的數量。}
+     {那是估計值。要看實際的數字，用 \code*{EXPLAIN ANALYZE}，或是看 slow query log。}
+
+\myth{\code{type} 是 \code{index}，表示有用到 index，所以沒問題。}
+     {它是把整個 index 從頭讀到尾，只比掃整張 table 好一點。要的是 \code{ref}、\code{range} 或更好的。}
+
+\myth{\code{LIMIT} 很小，查詢就一定快。}
+     {\code{OFFSET} 很大的時候，前面的 row 都要先讀過。有排序而且用不到 index 的時候，要全部排完才能取前幾筆。}
+
+\myth{用 \code*{FORCE INDEX} 把計畫固定下來最保險。}
+     {資料的分布會變。今天對的選擇，之後可能是錯的。先更新統計資訊、調整 index。}
+
+\myth{同一個 SQL 時快時慢，是 MySQL 快取了不適合的執行計畫。}
+     {MySQL 每一次執行都重新決定計畫。原因通常是參數、統計資訊、lock，或是資料在不在記憶體裡。}
+
+% ============================================================
+\blk{延伸問答}
+
+\qa{拿到一個慢的查詢，處理的步驟是什麼？}
+   {先確認它是不是真的慢在 DB：排除在 pool 排隊和等 lock。接著用 \code{EXPLAIN} 看 \code{type}、\code{key}、\code{rows}、\code{Extra}。沒有用到 index 的話，看是缺少 index 還是寫法讓它用不上。有用到但 \code{rows} 很大，看能不能用 composite index 縮小範圍。有 \code*{Using filesort} 的話，看能不能讓排序走 index。改完之後再看一次 \code{EXPLAIN}，並且比較前後的執行時間。}
+
+\qa{primary key 用遞增的整數還是 UUID？}
+   {從 index 的角度，遞增的整數比較好：短，而且新的資料都接在最後。隨機的 UUID 比較長，每個 secondary index 都要存它；新的資料會插在中間。需要在產生資料的時候就決定 ID、或是不想讓人從 ID 猜出數量的話，可以用依時間遞增的格式，例如 UUID v7，或是另外給一個對外用的編號。}
+
+\qa{什麼樣的欄位適合建 index？}
+   {常出現在條件、排序、\code{JOIN} 裡的欄位，而且值的種類要夠多。只有兩三種值的欄位，例如狀態，單獨建立幾乎沒有用；它適合放在 composite index 裡，和其他欄位一起縮小範圍。}
+
+\qa{在很大的 table 上加 index，會不會影響線上的服務？}
+   {MySQL 8 的 InnoDB 加 index 的時候，table 仍然可以讀寫，但是過程會占用 I/O 和 CPU，在有 replica 的架構裡還會造成延遲。所以選在流量低的時候做，並且先在資料量相近的環境試過要花多久。很大的 table 會用專門的工具分批進行。}
+
+\qa{一定要 \code{JOIN} 嗎？還是在程式裡分兩次查？}
+   {兩種都可以，看情況。同一個 DB 裡、有合適的 index 的 \code{JOIN}，通常比來回兩次快。分兩次查的好處是每個查詢都很簡單，可以各自用 cache，兩張 table 之後要拆到不同的 DB 也比較容易。要避免的是第三種：對清單裡的每一筆各查一次。}
+
+\qa{怎麼知道哪些 index 沒有在用？}
+   {MySQL 的 \code{sys} schema 裡有一個列出未使用 index 的 view，它記錄的是 server 啟動以來的情況。要觀察夠長的時間，涵蓋每個月才跑一次的報表之類的查詢，再決定刪除。MySQL 8 可以先把 index 設成 invisible：optimizer 不會用它，但它還在維護；確認沒有影響之後再真的刪掉。}

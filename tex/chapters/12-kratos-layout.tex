@@ -1,0 +1,406 @@
+\chapter{Kratos 的專案分層}
+\label{ch:kratos-layout}
+
+\begin{gist}
+Kratos 是 Go 的微服務 framework。它沒有自己的執行模型，底下用的是標準的 \code{net/http} 和 gRPC；它提供的是一套固定的做法：API 用 proto 定義、每個 API 都要做的事交給 middleware、錯誤有統一的格式、專案有固定的分層。
+
+官方的專案範本把程式分成四層：server、service、biz、data。biz 在中心，放 business logic，不 import 其他任何一層；data 反過來 import biz，實作 biz 定義的 interface。這就是\chref{ch:interface}{4}的依賴方向，Kratos 只是替每一層取了固定的名字和目錄。各層的物件由 \code{main} 組裝起來，範本用 Wire 這個工具產生組裝的程式碼。
+\end{gist}
+
+% ============================================================
+\blk{原理}
+
+\section{Kratos 提供什麼}
+
+只用 \code{net/http} 就可以寫出能用的 HTTP service。但是一個要上線的微服務還需要下面這些，每一項都要自己決定怎麼做。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.2cm}LL@{}}
+\toprule
+\hd{需求} & \hd{只用標準函式庫} & \hd{Kratos 的做法} \\
+\midrule
+\endhead
+API 的定義 & 手寫 route、request 和 response 的 struct、文件 & 用 proto 定義一次，產生 HTTP 和 gRPC 的程式碼，以及規格檔 \\*
+同時提供 HTTP 與 gRPC & 兩套程式碼 & 同一個 service 的實作，註冊到兩種 server \\
+log、tracing、rate limit、認證 & 每個 handler 自己加 & 統一的 middleware，HTTP 與 gRPC 共用 \\
+錯誤的格式 & 各寫各的 & 統一的 error 型別，可以跨 service 傳遞 \\
+設定檔 & 自己讀檔、自己解析 & 支援檔案、環境變數、設定中心 \\
+service 之間怎麼找到對方 & 把位址寫死 & service discovery，加上 load balance \\
+專案的結構 & 每個團隊不一樣 & 官方的範本，固定的分層 \\*
+結束時的處理 & 自己處理 signal & \code{kratos.App} 管理啟動和關閉 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+它的三個設計方向：
+
+\begin{itemize}
+  \item \textbf{以 proto 為中心。}API 長什麼樣子只寫在 \code{.proto} 裡，程式碼和文件都從它產生（\chref{ch:kratos-proto}{15}）。
+  \item \textbf{每個 API 都要做的事交給 middleware。}log、認證、rate limit 在 request 進到 business logic 之前統一處理（\chref{ch:kratos-request}{13}）。
+  \item \textbf{用小的 interface 保持可以替換。}註冊中心、設定的來源、編碼的格式、log 的輸出都是 interface。它也不內建 ORM，DB 要用什麼由專案自己決定。
+\end{itemize}
+
+因為沒有自己的執行模型，第一部分的結論全部適用：每個 request 在自己的 goroutine 裡處理；等 DB、等 Redis、等下游的時候只有 goroutine 停下來；framework 替每個 request 建立帶著 deadline 的 ctx，往下傳是寫程式的人的責任。
+
+\section{目錄結構}
+
+用官方的工具 \code{kratos new} 建立的專案：
+
+\begin{codeout}
+api/helloworld/v1/      proto 的定義，以及從它產生的 Go 程式碼
+cmd/server/             main.go（進入點）與 wire.go（組裝各層）
+configs/config.yaml     執行時的設定：port、DB 的位址、timeout
+internal/
+    conf/               設定檔的結構（也用 proto 定義）
+    server/             建立 HTTP 與 gRPC 的 server
+    service/            實作 proto 定義的 interface
+    biz/                business logic
+    data/               存取 DB、cache、其他的 service
+third_party/            外部的 proto 檔
+openapi.yaml            從 proto 產生的規格檔
+go.mod
+\end{codeout}
+
+自己寫的程式都在 \code{internal/} 底下。Go 規定 \code{internal} 裡的 package 不能被專案外面 import，所以別的 service 要用這裡的功能，只能透過 \code{api/} 定義的 HTTP 或 gRPC 介面。
+
+\section{四層的職責}
+
+\begin{figbox}
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  >={Stealth[length=2.2mm,width=1.7mm]},
+  lay/.style={draw=accent,line width=0.6pt,rounded corners=2.5pt,fill=white,minimum width=2.9cm,minimum height=1.55cm,align=center,inner sep=3pt},
+  core/.style={lay,fill=accentlight},
+  lab/.style={font=\sffamily\scriptsize,text=muted,inner sep=2pt,align=center},
+]
+\node[lay]  (SV) at (0,0)    {\textbf{server}\\{\scriptsize 建立 server}\\{\scriptsize 掛上 middleware}};
+\node[lay]  (SE) at (4.1,0)  {\textbf{service}\\{\scriptsize request、response}\\{\scriptsize 與業務物件的轉換}};
+\node[core] (BZ) at (8.2,0)  {\textbf{biz}\\{\scriptsize 業務的規則}\\{\scriptsize 定義 repo 的 interface}};
+\node[lay]  (DA) at (12.3,0) {\textbf{data}\\{\scriptsize 實作 repo}\\{\scriptsize 連 DB、Redis}};
+\draw[->,accent,line width=0.9pt] (SV.east) -- (SE.west);
+\draw[->,accent,line width=0.9pt] (SE.east) -- (BZ.west);
+\draw[->,accent,line width=0.9pt] (DA.west) -- (BZ.east);
+\node[lab,anchor=south] at (2.05,0.03) {import};
+\node[lab,anchor=south] at (6.15,0.03) {import};
+\node[lab,anchor=south] at (10.25,0.03) {import};
+\draw[->,muted,line width=0.8pt,densely dashed] ($(SV.south)+(0,-0.06)$) -- ++(0,-0.5) -| ($(DA.south)+(0,-0.06)$);
+\node[lab,anchor=north] at (6.15,-1.42) {執行的時候，一個 request 由左走到右，再原路回來};
+\end{tikzpicture}
+\end{figbox}
+\figcaption[Kratos 四層的 import 方向]{箭頭是 import 的方向。biz 沒有往外的箭頭。}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{1.6cm}LL@{}}
+\toprule
+\hd{層} & \hd{做什麼} & \hd{不該做什麼} \\
+\midrule
+\endhead
+server & 建立 HTTP 與 gRPC 的 server，掛上 middleware，把 service 註冊上去 & 任何 business logic \\*
+service & 實作 proto 產生的 interface：把 request 轉成業務的參數，呼叫 biz，再把結果轉成 response & 業務規則、直接存取 DB \\*
+biz & 業務規則與流程；定義它需要的資料存取 interface（repo） & 知道資料存在 MySQL 還是 Redis；碰 HTTP 或 proto 的細節 \\*
+data & 實作 biz 定義的 repo；管理 DB 與 Redis 的連線；包裝下游 service 的 client & 業務上的判斷 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\begin{tbl}[和第 4 章的對應]
+\begin{xltabular}{\linewidth}{@{}P{5.4cm}L@{}}
+\toprule
+\hd{\chref{ch:interface}{4}的說法} & \hd{在 Kratos 的專案裡} \\
+\midrule
+\endhead
+API 層 & \code{internal/service} \\*
+business logic & \code{internal/biz}，裡面的執行者習慣叫 usecase \\
+資料層 & \code{internal/data} \\
+DTO & \code{api/} 底下，由 proto 的 \code{message} 產生 \\
+DO & \code{internal/biz} 裡的 struct，例如 \code{biz.User} \\
+PO & \code{internal/data} 裡的 struct，例如 ORM 的 model \\
+\code{main} 裡手寫的組裝 & Wire 產生的 \code{wire_gen.go} \\*
+測試用的假實作 & biz 的 unit test 裡的 mock \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{service 層的寫法}
+
+proto 產生一個 interface，service 層實作它。內容只有三件事：拆 request、呼叫 biz、組 response。
+
+\begin{codego}
+type UserService struct {
+    v1.UnimplementedUserServer // 之後 proto 新增 rpc，這裡不會 compile 失敗
+    uc *biz.UserUsecase
+}
+
+func (s *UserService) Register(
+    ctx context.Context, req *v1.RegisterRequest,
+) (*v1.RegisterReply, error) {
+    u, err := s.uc.Register(ctx, req.Name, req.Password)
+    if err != nil {
+        return nil, err
+    }
+    return &v1.RegisterReply{Id: strconv.FormatInt(u.ID, 10), Name: u.Name}, nil
+}
+\end{codego}
+
+同一個 \code{UserService} 會同時註冊到 HTTP 的 server 和 gRPC 的 server，兩種協定共用這一份實作。
+
+\section{data 層的寫法}
+
+data 層有一個 \code{Data} struct，拿著所有的連線；每個 repo 再拿著 \code{Data}。
+
+\begin{codego}
+type Data struct {
+    db  *sql.DB       // MySQL 的 connection pool
+    rdb *redis.Client // Redis 的 client
+}
+
+func NewData(c *conf.Data) (*Data, func(), error) {
+    db, err := sql.Open(c.Database.Driver, c.Database.Source)
+    if err != nil {
+        return nil, nil, err
+    }
+    db.SetMaxOpenConns(50)
+    rdb := redis.NewClient(&redis.Options{Addr: c.Redis.Addr})
+    cleanup := func() { db.Close(); rdb.Close() } // 程式結束時執行
+    return &Data{db: db, rdb: rdb}, cleanup, nil
+}
+\end{codego}
+
+repo 的 method 有四個責任：
+
+\begin{codego}
+func (r *userRepo) FindByID(ctx context.Context, id int64) (*biz.User, error) {
+    u := &biz.User{}
+    err := r.data.db.QueryRowContext(ctx,
+        "SELECT id, name FROM users WHERE id = ?", id).Scan(&u.ID, &u.Name)
+    if errors.Is(err, sql.ErrNoRows) {
+        return nil, kerrors.NotFound("USER_NOT_FOUND", "user not found")
+    }
+    if err != nil {
+        return nil, err
+    }
+    return u, nil
+}
+\end{codego}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{6.2cm}L@{}}
+\toprule
+\hd{責任} & \hd{在上面的哪裡} \\
+\midrule
+\endhead
+把 ctx 傳給底層（\chref{ch:context}{3}） & \code{QueryRowContext(ctx, ...)} \\*
+防止 SQL injection（\chref{ch:mysql-pool}{18}） & 用 \code{?} 當值的位置，參數分開傳 \\*
+把 DB 的資料轉成業務的物件 & \code{Scan} 進 \code{biz.User} \\*
+把底層的 error 轉成業務的 error（\chref{ch:kratos-errors}{14}） & \code{sql.ErrNoRows} 變成 \code{USER_NOT_FOUND} \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+cache 是資料存取的細節，所以也寫在 repo 裡（\chref{ch:redis-cache}{21}）。資料如果來自另一個 service，對應的 gRPC client 同樣包在 data 層，實作 biz 定義的 interface。對 biz 來說，資料來自 DB 還是另一個 service 沒有分別。\chref{ch:layers}{9}的 BFF 就是這種結構的極端：它的 data 層幾乎全是下游 service 的 client。
+
+\section{transaction 由誰控制}
+
+一個業務動作常常要改好幾張 table，而且要全部成功或全部失敗。「哪些操作屬於同一個 transaction」是業務決定的，應該由 biz 控制；但 transaction 的物件是 DB 的東西，biz 不應該碰。
+
+常見的做法是 biz 定義一個 interface，data 實作，transaction 的物件放在 ctx 裡：
+
+\begin{codego}
+// biz 定義
+type Transaction interface {
+    InTx(ctx context.Context, fn func(ctx context.Context) error) error
+}
+
+// biz 使用：兩個 repo 的操作在同一個 transaction 裡
+err := uc.tx.InTx(ctx, func(ctx context.Context) error {
+    if err := uc.orderRepo.Create(ctx, order); err != nil {
+        return err // 回傳 error 就 rollback
+    }
+    return uc.stockRepo.Deduct(ctx, order.SKU, order.Qty)
+})
+\end{codego}
+
+data 層的 \code{InTx} 開始一個 transaction，把它放進新的 ctx，再呼叫 \code{fn}。每個 repo 的 method 執行 SQL 之前，先看 ctx 裡有沒有 transaction，有就用它。所以在 \code{fn} 裡面一定要用傳進來的那個 ctx，用錯就不在 transaction 裡了。
+
+\section{Wire：產生組裝的程式碼}
+
+每一層的 \code{NewXxx} 都需要下一層的物件當參數。手寫的話，\code{main} 要照正確的順序一個一個呼叫：
+
+\begin{codego}
+data, cleanup, err := data.NewData(confData)
+repo := data.NewUserRepo(data)
+uc := biz.NewUserUsecase(repo)
+svc := service.NewUserService(uc)
+httpSrv := server.NewHTTPServer(confServer, svc)
+grpcSrv := server.NewGRPCServer(confServer, svc)
+app := newApp(httpSrv, grpcSrv)
+\end{codego}
+
+service 一大，這段會有幾十行，每加一個依賴就要回來改。每一行該傳什麼，其實看 \code{NewXxx} 的參數型別就能決定，所以可以交給工具。Wire 的用法是：每一層把自己的 \code{NewXxx} 列成一組，\code{cmd} 底下的 \code{wire.go} 再列出要用哪幾組。
+
+\begin{codego}
+// internal/data/data.go
+var ProviderSet = wire.NewSet(NewData, NewUserRepo)
+
+// cmd/server/wire.go
+func wireApp(*conf.Server, *conf.Data) (*kratos.App, func(), error) {
+    panic(wire.Build(server.ProviderSet, data.ProviderSet,
+        biz.ProviderSet, service.ProviderSet, newApp))
+}
+\end{codego}
+
+執行 \code{wire} 這個指令之後，它算出「誰需要誰」的順序，產生 \code{wire_gen.go}，內容就是上面那段手寫的組裝。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{5.2cm}L@{}}
+\toprule
+\hd{特性} & \hd{說明} \\
+\midrule
+\endhead
+在開發的時候執行 & 它是一個產生程式碼的指令，產出的是普通的 Go 程式碼，可以直接讀和除錯 \\*
+缺少依賴時馬上知道 & \code{wire} 指令會直接報錯，不會等到程式啟動才發現 \\
+清理的 function & \code{NewData} 回傳的 \code{cleanup} 會被串起來，程式結束時照建立的相反順序執行 \\
+改了參數要重新產生 & 忘記的話 compile 會失敗 \\*
+不是 Kratos 的一部分 & 它是 Google 的獨立工具，Kratos 的範本採用了它 \\
+\bottomrule
+\end{xltabular}
+\tblnote{Wire 的 repo 在 2025 年 8 月被設成唯讀，不再更新。它只是產生程式碼的工具，現有的版本仍然可以用。替代的做法是手寫組裝，或是改用在執行時注入的工具。}
+\end{tbl}
+
+\section{設定、log、service discovery、metadata}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.9cm}LL@{}}
+\toprule
+\hd{項目} & \hd{做法} & \hd{要注意的} \\
+\midrule
+\endhead
+設定 & 值寫在 \code{configs/config.yaml}，結構用 proto 定義在 \code{internal/conf}，啟動時讀進 struct，再傳給各層的 \code{NewXxx} & 密碼和 key 不要放進設定檔再進版本控制，從環境變數或專門的服務注入。來源可以換成設定中心，也可以監聽變更 \\*
+log & 一個很小的 interface，實際的輸出可以接到任何 log 的函式庫。格式是 key 和 value & logger 在 \code{main} 建立，透過 \code{NewXxx} 傳給每一層。v3 改用標準函式庫的 \code{log/slog}（附錄 C） \\*
+service discovery & service 啟動時向註冊中心登記自己的名字和位址；呼叫的一方用名字查出有哪些 instance & 呼叫的一方有自己的 middleware 和 timeout，circuit breaker 掛在這裡 \\*
+metadata & 要跟著 request 穿過好幾個 service 的資訊，例如使用者的 ID。底層是 HTTP 的 header 與 gRPC 的 metadata & server 和 client 兩邊都要掛上 metadata 的 middleware。讀的時候從 ctx 拿 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\code{server.http.timeout} 這個設定，就是 framework 替每個 request 的 ctx 加上的 deadline，沒有設的話預設是 1 秒。\code{GOMAXPROCS}、\code{GOGC} 這類 Go runtime 的參數不放在這個檔案，用環境變數在部署的設定裡指定（\chref{ch:gmp}{1}）。
+
+metadata 的 key 用前綴決定傳多遠：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.2cm}L@{}}
+\toprule
+\hd{前綴} & \hd{傳多遠} \\
+\midrule
+\endhead
+\code{x-md-global-} & 整條呼叫鏈。A 呼叫 B、B 呼叫 C，三個都收得到 \\*
+\code{x-md-local-} & 只傳給直接呼叫的下一個 service \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{新增一個功能要動哪些地方}
+
+一個新的 API 通常由外往內走一遍：
+
+\begin{enumerate}
+  \item 在 proto 加一個 rpc 和它的 request、response，重新產生程式碼。
+  \item 在 service 加一個 method，實作新的 rpc。
+  \item 在 biz 的 usecase 加一個 method，寫業務規則。
+  \item 需要新的資料操作時，在 biz 的 repo interface 加一行。
+  \item 在 data 實作它，測試用的假實作也跟著加。
+\end{enumerate}
+
+第 4 步之後，data 沒有跟著實作就 compile 不過，所以不會漏。只是資料多一個欄位的話，改 biz 的 struct 和 data 的 SQL 就好，interface 不用動。
+
+% ============================================================
+\blk{實測}
+
+\begin{tbl}[用官方的工具建立專案]
+\begin{xltabular}{\linewidth}{@{}P{5.4cm}L@{}}
+\toprule
+\hd{做了什麼} & \hd{結果} \\
+\midrule
+\endhead
+\code*{go install} 安裝 \code{kratos} 這個指令之後直接執行 & \code*{kratos: command not found}。執行檔在 \code{~/go/bin}，要先把它加進 \code{PATH} \\*
+用 v2.9.2 的工具執行 \code*{kratos new helloworld} & 產生的 \code{go.mod} 是 Kratos v3.0.0。工具抓的是範本 repo 最新的內容，不是和工具同一版 \\*
+看產生的專案 & 範例是一個 Todo 的 service（\code{api/todo/v1/todo.proto}），已經接好 ent，並且用 \code{buf} 產生程式碼 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{範本會跟著最新的版本走。}要建立 v2 的專案，不能只靠安裝 v2 的工具。兩個版本的差別在附錄 C。
+
+\textbf{換掉 data，biz 不用改。}\code{store/01-crud} 用手寫的 SQL 實作 repo；\code{store/01-crud-gorm} 和 \code{store/01-crud-ent} 把 data 層換成兩種 ORM，各用自己的 table。三個版本的 biz 完全相同，只有 data 的實作和 \code{main} 的組裝不一樣。
+
+\begin{tbl}[三種 data 的實作送出的 SQL]
+\begin{xltabular}{\linewidth}{@{}P{2.4cm}LLL@{}}
+\toprule
+ & \hd{手寫 SQL} & \hd{GORM} & \hd{ent} \\
+\midrule
+\endhead
+新增 & \code*{INSERT INTO users (name) VALUES (?)} & 多填了 \code{created_at} & \code*{INSERT INTO ent_users (name) VALUES (?)} \\*
+用 ID 查一筆 & \code*{SELECT id, name ... WHERE id = ?} & \code*{SELECT * ... WHERE id = 1 ORDER BY id LIMIT 1} & \code*{SELECT id, name ... WHERE id = ? LIMIT 2} \\
+查不到資料時的 log & 沒有 & 印出一行看起來像錯誤的 \code*{record not found} & 沒有 \\
+建立 table 時的 collation & MySQL 的預設 & MySQL 的預設 & 指定 \code{utf8mb4_bin}，會區分大小寫 \\*
+沒有請求時的 goroutine & 9 & 8 & 9 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{ORM 沒有取代下面兩層。}三個版本用的是同一個 \code{database/sql} 的 connection pool，goroutine 和連線的數字幾乎一樣。\chref{ch:mysql-pool}{18}的結論換成 ORM 之後都成立。
+
+\textbf{ORM 送出的 SQL 和想像的不一定一樣。}例如 GORM 查一筆時多了排序，欄位是 \code{*}。使用之前要打開它的 SQL log 看過一次。
+
+ent 的程式碼產生器第一次執行失敗，原因是它依賴的 \code{golang.org/x/tools} 版本太舊，讀不懂 Go 1.27。先用 \code*{go get golang.org/x/tools@latest} 升級再產生就成功。
+
+% ============================================================
+\blk{常見誤解}
+
+\myth{Kratos 有自己的網路層，所以比較快。}
+     {它包在 \code{net/http} 和 gRPC 的外面，多一層只會多做一點事。選它的理由是規範和可以維護，不是效能。}
+
+\myth{service 層是放 business logic 的地方。}
+     {service 只做轉換：拆 request、呼叫 biz、組 response。規則在 biz。}
+
+\myth{biz 會 import data，因為它要呼叫 data。}
+     {biz 只認得自己定義的 interface。import 的方向是 data 指向 biz。}
+
+\myth{Wire 在程式執行的時候負責建立物件。}
+     {它是開發時執行的指令，產出的是一行一行的 \code{NewXxx}。程式執行時沒有它。}
+
+\myth{沒有 Wire 就不能用 Kratos。}
+     {手寫組裝的效果完全一樣。這份筆記的實驗都沒有用 Wire。}
+
+\myth{用了 ORM，就不用管 connection pool 和 ctx。}
+     {ORM 底下還是同一個 \code{database/sql}。pool 的上限要設，ctx 也要傳；GORM 要寫 \code{db.WithContext(ctx)}，漏掉了 deadline 就斷了。}
+
+\myth{transaction 是 DB 的事，應該完全寫在 data 層。}
+     {「哪些操作要一起成功」是業務決定的。由 biz 透過 interface 控制範圍，data 負責實際的 transaction。}
+
+\myth{安裝哪一版的 \code{kratos} 工具，建立的就是哪一版的專案。}
+     {實測 v2.9.2 的工具建立出來的是 v3.0.0 的專案。}
+
+\myth{設定檔裡可以直接放 DB 的密碼。}
+     {設定檔會進版本控制。密碼和 key 要從環境變數或專門管理 secret 的服務注入。}
+
+% ============================================================
+\blk{延伸問答}
+
+\qa{分成四層會不會太多？}
+   {對小的 service 來說是多的，每個功能都要多寫幾段轉換。它換來的是\chref{ch:interface}{4}說的那幾件事：測試不需要 DB、換儲存的方式不動 biz、多個人可以各改各的層。Kratos 的定位是多人長期維護的微服務，所以範本替你選了付這筆成本。}
+
+\qa{為什麼不直接在 service 層查 DB？}
+   {那樣規則和 SQL 會混在處理 HTTP 的程式碼裡。同一個規則要從 gRPC、排程、另一個 API 使用時，就只能複製。放在 biz，任何入口都能呼叫同一個 method。}
+
+\qa{log 的物件為什麼要一層一層傳，不用全域變數？}
+   {和其他依賴一樣，從參數傳進來的東西在測試時可以換掉，也看得出每一層用了什麼。代價是每個 \code{NewXxx} 都多一個參數，這也是需要 Wire 的原因之一。}
+
+\qa{Wire 不再更新了，還要用嗎？}
+   {現有的專案沒有立刻換掉的理由，它產生的只是普通的程式碼。新的專案可以直接手寫組裝：依賴不多的時候，那幾十行並不難維護，而且少一個工具。}
+
+\qa{repo 的 interface 應該照 table 切，還是照業務切？}
+   {照業務。interface 是 biz 用自己的話說出「我需要什麼」，例如「用名稱找使用者」。它背後用了幾張 table、有沒有 cache，是 data 的事。}
+
+\qa{一個 request 需要另一個 service 的資料，client 放在哪一層？}
+   {data 層。它和 DB 一樣是「資料從哪裡來」的細節。biz 定義 interface，data 用 gRPC client 實作。這樣之後把那份資料搬回自己的 DB，或是加一層 cache，biz 都不用改。}

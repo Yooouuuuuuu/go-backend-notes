@@ -1,0 +1,224 @@
+\chapter{service 的分層：Gateway、BFF、RPC}
+\label{ch:layers}
+
+\begin{gist}
+外部的 request 進來之後，通常會經過三層。最外面是 API Gateway，處理所有 API 都一樣的事，例如 TLS、驗簽、rate limit。中間是 BFF，替某一種 client 把好幾個內部 service 的資料組合成它要的樣子。最裡面是各自負責一塊業務的 service，彼此用 gRPC 呼叫。
+
+對外的介面重視好接、看得懂，所以用 HTTP 和 JSON。對內的介面重視效率和型別，所以用 gRPC。層數一多，timeout 和 retry 就要整條鏈一起設計：每一層各自 retry 三次，三層下來，最底層收到的是 27 倍的量。
+\end{gist}
+
+% ============================================================
+\blk{原理}
+
+\section{一個 request 會經過哪些層}
+
+\begin{figbox}
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  >={Stealth[length=2.2mm,width=1.7mm]},
+  ext/.style={draw=muted,line width=0.6pt,rounded corners=2.5pt,fill=white,minimum width=2.2cm,minimum height=1.15cm,align=center},
+  lay/.style={draw=accent,line width=0.6pt,rounded corners=2.5pt,fill=accentlight,minimum width=3.1cm,minimum height=1.15cm,align=center,inner sep=2pt},
+  svc/.style={draw=accent,line width=0.6pt,rounded corners=2.5pt,fill=white,minimum width=2.6cm,minimum height=0.7cm,align=center},
+  lab/.style={font=\sffamily\scriptsize,text=muted,inner sep=2pt,align=center},
+]
+\node[ext] (C) at (0,0) {\textbf{client}\\{\scriptsize 外部的程式}};
+\node[lay] (G) at (3.75,0) {\textbf{API Gateway}\\{\scriptsize 共通的檢查、轉發}};
+\node[lay] (B) at (8.0,0) {\textbf{BFF}\\{\scriptsize 組合多個 service 的資料}};
+\node[svc] (S1) at (12.3,0.95)  {訂單 service};
+\node[svc] (S2) at (12.3,0)     {使用者 service};
+\node[svc] (S3) at (12.3,-0.95) {商品 service};
+\draw[->,accent,line width=0.9pt] (C.east) -- (G.west);
+\draw[->,accent,line width=0.9pt] (G.east) -- (B.west);
+\foreach \s in {S1,S2,S3} { \draw[->,accent,line width=0.9pt] (B.east) -- (\s.west); }
+\node[lab,anchor=north] at (1.65,-0.62) {HTTP、JSON};
+\node[lab,anchor=north] at (5.88,-0.62) {HTTP 或 gRPC};
+\node[lab,anchor=north] at (10.3,-1.05) {gRPC};
+\end{tikzpicture}
+\end{figbox}
+\figcaption[API Gateway、BFF、service 三層]{由外往內的三層。小的系統不一定三層都有。}
+
+這三層是邏輯上的角色，不一定是三個獨立的程式。規模小的時候，Gateway 的工作可以由 service 自己的最外層做，BFF 和 service 也可以是同一個。重點是知道每一件事屬於哪個角色，之後要拆開時才拆得動。
+
+\section{對外和對內是兩種介面}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.6cm}LL@{}}
+\toprule
+ & \hd{對外：HTTP 與 JSON} & \hd{對內：gRPC} \\
+\midrule
+\endhead
+呼叫者 & 控制不了的外部程式 & 自己公司的 service \\*
+優先考慮 & 容易接、人看得懂、任何語言都能呼叫 & 效率、型別、可以產生 client 的程式碼 \\
+資料格式 & JSON，是文字 & protobuf，是 binary，比較小也比較快 \\
+連線 & 通常一個 request 一個 response & HTTP/2 的長連線，很多個 request 共用一條 \\
+安全 & \chref{ch:sign}{7}和\chref{ch:idem}{8}的全部 & 內部網路、mTLS、service 之間的身分 \\*
+合約 & 欄位的名字 & 欄位的編號（\chref{ch:api-spec}{6}） \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{API Gateway 做什麼}
+
+Gateway 處理的是「每一個 API 都要做，而且做法都一樣」的事。
+
+\begin{itemize}
+  \item TLS 的終點：HTTPS 在這裡解開。
+  \item 驗證身分：驗簽，或是驗 token。
+  \item rate limit：按接入方計算的額度。
+  \item routing：依 path 把 request 轉給後面對的 service。
+  \item 共通的紀錄：access log、request id、metrics。
+\end{itemize}
+
+它不應該知道任何業務。判斷標準是：這段邏輯換成另一個 API，要不要改？不用改的才屬於 Gateway。
+
+\section{BFF 是什麼}
+
+BFF 是 Backend for Frontend。它是替「某一種 client」量身做的一層：對外提供那種 client 需要的 API，對內呼叫好幾個 service，把結果組合起來。
+
+以訂單的詳細頁面為例。畫面上同時有訂單、買家、商品三種資料，分別在三個 service 裡。沒有 BFF 的話，client 要自己打三次，再自己組合。有了 BFF，client 打一次，BFF 在內部同時呼叫三個 service，組成一個 response 回去。
+
+\begin{tbl}[BFF 做的事]
+\begin{xltabular}{\linewidth}{@{}P{3.0cm}L@{}}
+\toprule
+\hd{工作} & \hd{說明} \\
+\midrule
+\endhead
+組合 & 一個對外的 API，背後呼叫好幾個 service，把結果合成一個 response \\*
+裁剪 & 內部的資料很完整，只挑這種 client 需要的欄位回去 \\*
+轉換 & 把內部的格式轉成對外的格式，例如 ID 轉成字串、enum 轉成有意義的文字 \\*
+轉換協定 & 對外是 HTTP 和 JSON，對內是 gRPC \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+為什麼是「一種 client 一個」：手機 App、網頁、開放給合作夥伴的 API，要的資料和格式都不一樣。共用同一組 API 的話，它會變成所有需求的聯集，每個 client 都拿到一堆用不到的欄位，改任何一個都怕影響其他人。
+
+BFF 裡不放業務規則。「訂單可不可以取消」這種判斷屬於訂單 service。BFF 只負責問、組合、轉換。業務規則如果寫在 BFF，另一個 BFF 就得再寫一次，兩邊遲早會不一致。
+
+用\chref{ch:interface}{4}的話來說，BFF 處理的是「一個 DTO 由好幾個 DO 組成」的那種轉換。
+
+\section{API Gateway 和 BFF 的差別}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.0cm}LL@{}}
+\toprule
+ & \hd{API Gateway} & \hd{BFF} \\
+\midrule
+\endhead
+處理什麼 & 所有 API 都一樣的事 & 某一種 client 特有的事 \\*
+知不知道業務的資料 & 不知道，只看 header、path、身分 & 知道 response 裡有哪些欄位、從哪個 service 來 \\
+有幾個 & 通常整個平台一個 & 一種 client 一個 \\
+常見的形式 & 現成的產品加上設定 & 自己寫的 service \\*
+誰維護 & 平台或基礎建設的團隊 & 負責那種 client 的團隊 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{內部呼叫要一起設計的事}
+
+service 之間的呼叫看起來像 function call，但中間隔著網路。下面每一項都要有答案。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.4cm}L@{}}
+\toprule
+\hd{主題} & \hd{做法} \\
+\midrule
+\endhead
+timeout & deadline 跟著 ctx 跨 service 傳下去。下游能用的時間，不超過上游還剩下的時間（\chref{ch:context}{3}） \\*
+retry & 只 retry 值得再試的錯誤，例如 timeout、暫時無法服務。次數有上限，間隔一次比一次長 \\
+idempotency & 會被 retry 的寫入一定要能安全地重送，否則 retry 就是重複執行（\chref{ch:idem}{8}） \\
+錯誤 & 用帶著穩定代碼的錯誤。跨過一層 service 之後，上游還能判斷是哪一種錯 \\
+circuit breaker & 下游連續失敗時，暫時不再呼叫它，直接回錯誤，讓它有時間恢復 \\
+tracing & trace ID 跟著每一次呼叫傳下去，才能把一個 request 在各個 service 的紀錄串起來 \\*
+service discovery 與 load balance & 向註冊中心查詢有哪些 instance，由 client 這一邊決定打哪一個 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{timeout 和 retry 要算預算}
+
+timeout 和 retry 是綁在一起的。上游給這個 request 1 秒，下游的每一次嘗試如果也給 1 秒，就沒有時間 retry。比較合理的分法是：每次嘗試 400 ms，最多試兩次，加起來不超過上游的 1 秒。
+
+retry 還會放大流量。假設有三層，每一層失敗時都 retry 到三次：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.0cm}L@{}}
+\toprule
+\hd{層} & \hd{最底層失敗時，這一層發出幾次呼叫} \\
+\midrule
+\endhead
+第一層 & 3 次 \\*
+第二層 & 每次被呼叫都試 3 次，共 9 次 \\*
+第三層，最靠近故障的地方 & 每次被呼叫都試 3 次，共 27 次 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+最底層本來就是因為撐不住才失敗，這時反而收到 27 倍的量。所以 retry 通常只在一層做：最外層，或是最靠近失敗的那一層。其他層遇到錯誤就直接往上回。
+
+間隔要一次比一次長，並且加上一點隨機。固定的間隔會讓所有的呼叫者在同一個時間點一起重試。
+
+\section{同時呼叫好幾個下游}
+
+BFF 最常見的寫法，是同時呼叫好幾個 service，等它們都回來再組合。這時要先想好兩件事。
+
+\begin{itemize}
+  \item \textbf{哪些是一定要有的，哪些可以沒有。}訂單的資料拿不到，整個 request 就失敗。推薦商品拿不到，可以回一個空的清單，其他的照常回。
+  \item \textbf{每個下游各有多少時間。}一定要有的那幾個共用整體的 deadline；可以沒有的那幾個給比較短的 timeout，時間到就放棄，不要讓它們拖慢整個 response。
+\end{itemize}
+
+寫法是\chref{ch:context}{3}的 \code{errgroup}，加上替個別下游衍生比較短的 ctx。
+
+\section{什麼時候不需要這麼多層}
+
+每多一層，就多一次網路呼叫、多一個要部署和監控的程式、多一個會出錯的地方。只有一種 client、只有一兩個 service 的時候，讓 service 直接對外就好：驗簽和 rate limit 放在它的最外層，組合資料的工作放在它的 API 層。
+
+分層的訊號是：同一段檢查在好幾個 service 裡重複出現，這時抽成 Gateway；或是同一組 API 開始為了不同的 client 加上一堆條件判斷，這時拆出 BFF。
+
+% ============================================================
+\blk{常見誤解}
+
+\myth{BFF 就是 API Gateway。}
+     {Gateway 處理所有 API 共通的事，不知道業務的資料。BFF 是替某一種 client 組合資料，知道 response 裡有什麼。}
+
+\myth{BFF 是放業務邏輯的地方。}
+     {業務規則屬於後面的 service。BFF 只負責呼叫、組合、轉換。規則寫在 BFF，有第二個 BFF 時就要再寫一次。}
+
+\myth{所有的 client 共用一個 BFF 就好。}
+     {那樣它會變成所有需求的聯集。BFF 的意思就是一種 client 一個。}
+
+\myth{內部的呼叫在自己的網路裡，不需要 timeout。}
+     {下游變慢時，沒有 timeout 的上游會一直等，goroutine 和連線越積越多，最後一起倒。}
+
+\myth{每一層都 retry，系統比較可靠。}
+     {三層各試 3 次，最底層收到 27 倍的量。retry 只在一層做。}
+
+\myth{retry 之後成功就沒事了。}
+     {第一次可能其實已經成功，只是 response 沒有回來。寫入的操作沒有 idempotency 的話，retry 就是做了兩次。}
+
+\myth{gRPC 比較快，所以對外也應該用 gRPC。}
+     {對外重視的是好接。外部的開發者用任何語言、甚至用 curl 都能呼叫 HTTP 和 JSON；gRPC 需要對方用產生出來的 client。}
+
+\myth{分層越細，架構越好。}
+     {每一層都有成本。沒有重複的檢查、沒有不同 client 之間的衝突時，不需要先分。}
+
+% ============================================================
+\blk{延伸問答}
+
+\qa{為什麼不讓 client 直接呼叫各個 service？}
+   {三個理由。內部的 service 不應該暴露在公開的網路上，每一個都要做完整的安全檢查太貴。client 要打好幾次再自己組合，在手機的網路上很慢。內部的 service 一拆分或改介面，所有的 client 都要跟著改；中間有一層，就可以把變動擋在裡面。}
+
+\qa{驗簽應該放在 Gateway 還是 service？}
+   {有 Gateway 就放 Gateway，越早擋掉越好。但 service 不能因此完全相信進來的 request：Gateway 驗完之後，要用內部可信的方式把身分傳下去，service 只接受來自 Gateway 的呼叫。}
+
+\qa{circuit breaker 是怎麼運作的？}
+   {它有三個狀態。平常是關著的，request 正常通過。失敗的比例超過門檻就打開，這段時間所有的 request 直接失敗，不去呼叫下游。過一陣子變成半開，放少量的 request 過去試試看，成功就關回去，失敗就再打開。}
+
+\qa{下游 timeout 了，上游應該回什麼？}
+   {回 504，並且讓呼叫者知道這個 request 的結果不確定。不能回成一般的 500，更不能當成失敗就把資料改回去：下游可能其實已經做完了。這也是寫入的 API 需要 idempotency key 的原因。}
+
+\qa{BFF 同時呼叫三個 service，其中一個失敗了怎麼辦？}
+   {看那一個是不是必要的。必要的失敗，整個 request 就失敗，其他兩個也應該跟著取消，不用白做。不必要的失敗，就用預設值代替，在 response 裡標示這一塊暫時沒有。}
+
+\qa{service 之間用 HTTP 和 JSON 不行嗎？}
+   {可以，很多系統這樣做。gRPC 的好處是 client 的程式碼由定義產生、型別在 compile 時檢查、連線可以重複使用。service 不多、團隊不大的時候，這些好處不一定值得多學一套工具。}

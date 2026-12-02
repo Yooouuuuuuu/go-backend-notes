@@ -1,0 +1,50 @@
+\chapter*{關於這份筆記}
+\addcontentsline{toc}{chapter}{關於這份筆記}
+\markboth{關於這份筆記}{}
+
+這份筆記整理 Go 後端開發的觀念，以及為了確認這些觀念而實際跑過的實驗。前兩部分和框架無關，換成別的框架也適用；第三部分才說明用 Kratos 要怎麼做。
+
+\section*{結構}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.4cm}L@{}}
+\toprule
+\hd{部分} & \hd{內容} \\
+\midrule
+\endhead
+第 0 章\quad Cheat sheet & 只有表格。用來查「該選哪一個」和「數字是多少」 \\*
+第一部分\quad Go & runtime 怎麼排程、goroutine 等待時發生什麼事、context、interface \\
+第二部分\quad API & 對外的 API 怎麼設計、怎麼保護、怎麼通知對方。不涉及任何框架 \\
+第三部分\quad 用 Kratos 實作 & 第二部分的每一件事，在 Kratos 裡放在哪裡、怎麼寫 \\
+第四部分\quad 資料層 & MySQL 的連線、同時寫入、慢的查詢；Redis 的 cache 與其他用途 \\*
+附錄 & 實驗索引、環境、Kratos v2 與 v3 的差異 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section*{每一章的五個區塊}
+
+第 1 章之後，每一章都照同一個順序寫。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.2cm}L@{}}
+\toprule
+\hd{區塊} & \hd{內容} \\
+\midrule
+\endhead
+一句話 & 章名下方的色塊。用講話的方式把這一章的核心說完 \\*
+原理 & 這個主題怎麼運作。分成有編號的小節，目錄裡列的就是這些小節 \\
+實測 & 做了什麼實驗、量到什麼數字、程式在專案裡的哪個路徑。沒有做實驗的章沒有這一塊 \\
+常見誤解 & 容易想錯的地方。左邊是錯的說法，右邊是實際的情況 \\*
+延伸問答 & 短的問題與短的回答 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section*{慣例}
+
+\begin{itemize}
+  \item 專有名詞用英文，例如 goroutine、thread、queue、middleware、index。
+  \item 「實測」區塊裡的數字是實際執行得到的。換一台機器，數字會不同，但大小關係應該一樣。
+  \item 完整的程式不放在這份文件裡，放在 \repourl。文中只寫路徑，例如 \code{gmp/01-count/main.go}，以及說明用的幾行片段。
+\end{itemize}

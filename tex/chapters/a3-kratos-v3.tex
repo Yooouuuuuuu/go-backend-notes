@@ -1,0 +1,89 @@
+\chapter{Kratos v2 與 v3}
+\label{app:kratos-v3}
+
+這份筆記裡所有 Kratos 的實驗，用的都是 v2.9.2。Kratos 已經有 v3。這個附錄列出兩個版本之間確認過的差別，以及 v2 的一個安全問題。
+
+\section{哪些地方不一樣}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.4cm}LL@{}}
+\toprule
+\hd{項目} & \hd{v2} & \hd{v3} \\
+\midrule
+\endhead
+module 的路徑 & \code{github.com/go-kratos/kratos/v2} & 結尾改成 \code{/v3}。升級時每個 import 都要改 \\*
+log & Kratos 自己的 \code{log} package，包括 \code{log.Helper} & 改用標準函式庫的 \code{log/slog} \\
+JWT 的 middleware & 在主要的 module 裡 & 搬到 \code{contrib/middleware/jwt/v3} \\
+OpenTelemetry & tracing 的 middleware 在主要的 module 裡 & 相關的整合在 \code{contrib/otel/v3} \\*
+JSON 的編碼 & 一個 \code{encoding/json}，同時處理一般的 struct 和 proto 的 message & 拆成 \code{encoding/json} 和 \code{encoding/protojson} \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+方向是把和特定函式庫綁在一起的功能，從主要的 module 搬到 \code{contrib} 底下，讓主要的 module 依賴得更少；log 則直接採用標準函式庫後來加入的 \code{log/slog}。
+
+\section{工具產生的專案}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.4cm}L@{}}
+\toprule
+\hd{做了什麼} & \hd{看到的結果} \\
+\midrule
+\endhead
+用 v2.9.2 的 \code{kratos} 工具執行 \code*{kratos new helloworld} & 產生的專案用的是 Kratos v3.0.0 \\*
+範例的內容 & 一個 Todo 的 service，proto 在 \code{api/todo/v1/todo.proto}，有 7 個 rpc \\
+產生程式碼的方式 & \code{buf}，設定在 \code{buf.yaml} 和 \code{buf.gen.yaml} \\
+用到的外掛 & 四個，和\chref{ch:kratos-proto}{15}列的相同 \\*
+資料層 & 已經接好 ent \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+工具抓的是範本 repo 最新的內容，所以工具的版本和產生出來的專案版本不一定相同。產生之後先看 \code{go.mod} 確認。
+
+\section{CVE-2026-6993}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.0cm}L@{}}
+\toprule
+\hd{項目} & \hd{內容} \\
+\midrule
+\endhead
+影響的版本 & v2.9.2 和之前的版本 \\*
+位置 & HTTP server 的 \code{NewServer} \\
+問題 & 比對不到 route 的 request，會交給 Go 標準函式庫的全域預設 route（\code{http.DefaultServeMux}）處理 \\
+後果 & 程式裡任何 package 註冊在全域預設 route 上的 handler，都會從對外的 port 被存取到。最典型的是 \code*{import _ "net/http/pprof"} 註冊的 \code{/debug/pprof/} \\*
+嚴重程度 & 中等 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+這也是\chref{ch:kratos-errors}{14}實測到的兩個現象的原因：不存在的 path，以及 path 存在但 method 不對，預設都回純文字的 \code*{404 page not found}。那是全域預設 route 在沒有註冊任何東西時的回應。
+
+留在 v2 的處理方式：
+
+\begin{codego}
+srv := khttp.NewServer(
+    khttp.NotFoundHandler(kit.NotFound),                 // 不存在的 path
+    khttp.MethodNotAllowedHandler(kit.MethodNotAllowed), // method 不對
+)
+\end{codego}
+
+明確指定這兩個 handler 之後，比對不到的 request 就不會再掉到全域的預設 route。另外，pprof 這類診斷用的 handler 本來就不應該和對外的 API 開在同一個 port；把它們放在另一個只有內部連得到的 port 上。
+
+\section{這份筆記的內容，哪些和版本有關}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{5.2cm}L@{}}
+\toprule
+\hd{內容} & \hd{和版本的關係} \\
+\midrule
+\endhead
+第一、二、四部分 & 和 Kratos 無關 \\*
+第三部分的實測 & 都是 v2.9.2 的行為。換成 v3 之前，把 \code{kratos/} 底下的程式改成 v3 再跑一次確認 \\
+預設的 404 與 405、error 外洩 & v2.9.2 的行為（\chref{ch:kratos-errors}{14}） \\
+log 的寫法 & v2 的 \code{log.Helper}；v3 改成 \code{log/slog} \\*
+import 的路徑 & 文中的程式碼片段都是 \code{/v2} \\
+\bottomrule
+\end{xltabular}
+\end{tbl}

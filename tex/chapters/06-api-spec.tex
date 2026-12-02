@@ -1,0 +1,317 @@
+\chapter{API 的規格文件}
+\label{ch:api-spec}
+
+\begin{gist}
+API 的規格文件，是用一個機器讀得懂的檔案，描述每個 path、每個參數和 response 的形狀。最常見的格式是 OpenAPI。文件網站、client 的 SDK、API Gateway 的設定，都可以從這個檔案產生。
+
+關鍵是讓它和程式碼來自同一個來源。常見的做法是先寫介面的定義，例如 proto，再從定義同時產生 server 的程式碼和規格檔，文件就不會和程式對不上。另外要記得，規格檔只描述形狀。簽名怎麼算、request 能不能重送、多久可以打一次，這些行為它描述不了，要另外寫清楚。
+\end{gist}
+
+% ============================================================
+\blk{原理}
+
+\section{「OpenAPI」的兩個意思}
+
+這個詞有兩種用法，講的是不同的東西。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.4cm}LL@{}}
+\toprule
+ & \hd{OpenAPI 規格} & \hd{開放平台的 API} \\
+\midrule
+\endhead
+是什麼 & 一種描述 HTTP API 的檔案格式，檔名通常是 \code{openapi.yaml}。前身叫 Swagger & 開放給外部的開發者、合作夥伴呼叫的 API \\*
+回答的問題 & 這個 API 有哪些 path、參數，response 長什麼樣子 & 怎麼讓不受信任的外部程式，安全又穩定地使用我們的 service \\*
+相關的主題 & 文件怎麼維護、怎麼和程式碼保持一致 & 身分、簽名、防止重放、rate limit、版本與相容 \\*
+在這份筆記 & 這一章 & \chref{ch:api-design}{5}、\chref{ch:sign}{7}、\chref{ch:idem}{8} \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+左邊是右邊的工具：開放平台一定要有準確的文件，規格檔是產生文件的來源。
+
+\section{規格檔長什麼樣子}
+
+\begin{codeout}
+openapi: 3.0.3
+info:
+  title: Todo API
+  version: 1.0.0
+paths:
+  /v1/todos/{id}:
+    get:
+      operationId: TodoService_GetTodo
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Todo'
+components:
+  schemas:
+    Todo:
+      type: object
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+\end{codeout}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.2cm}L@{}}
+\toprule
+\hd{區塊} & \hd{內容} \\
+\midrule
+\endhead
+\code{paths} & 每個 path、每種 HTTP method、參數從哪裡來、會回什麼 \\*
+\code{components.schemas} & request 和 response 用到的資料結構，也就是\chref{ch:interface}{4}說的 DTO \\*
+\code{operationId} & 這個操作的名字。產生 client 的程式碼時，它會變成 function 的名字 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{規格檔的用途}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.2cm}L@{}}
+\toprule
+\hd{用途} & \hd{說明} \\
+\midrule
+\endhead
+互動式的文件 & 交給 Swagger UI 這類工具，就是一個可以點選、可以直接試打的文件網站 \\*
+產生 client 的 SDK & 外部的開發者用工具產生各種語言的呼叫程式碼，不用手寫 \\
+匯入 API Gateway & Gateway 依照規格檔建立 route，並檢查參數 \\
+假的 server 與合約測試 & 前端可以在後端寫完之前，對著依規格檔產生的假 server 開發 \\*
+相容性檢查 & 比對新舊兩版的規格檔，找出會讓舊的 client 壞掉的改動 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{讓文件和程式碼一致：兩個方向}
+
+手寫的文件一定會和程式碼對不上，差別只是多久之後。要一致，就要讓其中一個從另一個產生。方向有兩種。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.4cm}LL@{}}
+\toprule
+ & \hd{code first} & \hd{definition first} \\
+\midrule
+\endhead
+先寫什麼 & handler 的程式碼和型別 & 介面的定義檔，例如 proto 或 \code{openapi.yaml} \\*
+文件怎麼來 & 工具從程式碼反推 & 和程式碼一起，從定義產生 \\
+例子 & Python 的 FastAPI & 從 proto 產生 Go 的程式碼和 \code{openapi.yaml} \\
+優點 & 上手快，只需要會一種語言 & 介面可以在實作之前先被審查；同一份定義可以產生多種語言的 client \\*
+代價 & 介面是實作的副產品，容易被實作的細節帶著走 & 多一個產生的步驟，要維護工具的設定 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+用 definition first 的時候，\code{openapi.yaml} 是產生出來的檔案。要改 API，改的是定義檔，不是它。
+
+\section{從 proto 產生}
+
+proto 原本是 gRPC 用的介面定義。在 rpc 上加一段 \code{google.api.http} 的標註，同一份定義就可以同時描述 HTTP 的 path 和 method。
+
+\begin{codego}
+service TodoService {
+  rpc GetTodo(GetTodoRequest) returns (Todo) {
+    option (google.api.http) = { get: "/v1/todos/{id}" };
+  }
+  rpc CreateTodo(CreateTodoRequest) returns (Todo) {
+    option (google.api.http) = { post: "/v1/todos" body: "todo" };
+  }
+}
+\end{codego}
+
+\begin{figbox}
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  >={Stealth[length=2.2mm,width=1.7mm]},
+  src/.style={draw=accent,line width=0.6pt,rounded corners=2.5pt,fill=accentlight,minimum width=3.2cm,minimum height=1.1cm,align=center},
+  gen/.style={draw=muted,line width=0.6pt,rounded corners=2.5pt,fill=white,minimum height=0.66cm,align=left,text width=6.0cm,inner sep=4pt},
+  lab/.style={font=\sffamily\scriptsize,text=muted,inner sep=3pt,align=center},
+]
+\node[src] (P) at (0,0) {\textbf{todo.proto}\\{\scriptsize 手寫，唯一的來源}};
+\node[gen] (G1) at (9.6,1.26)  {\textbf{資料結構}\quad request 與 response 的 struct};
+\node[gen] (G2) at (9.6,0.42)  {\textbf{gRPC}\quad server 的 interface 與 client};
+\node[gen] (G3) at (9.6,-0.42) {\textbf{HTTP}\quad route 與 handler};
+\node[gen] (G4) at (9.6,-1.26) {\textbf{openapi.yaml}\quad 規格檔};
+\coordinate (M) at (5.2,0);
+\draw[accent,line width=0.9pt] (P.east) -- (M);
+\foreach \g in {G1,G2,G3,G4} { \draw[->,accent,line width=0.9pt] (M) |- (\g.west); }
+\node[lab,anchor=south] at (3.4,0.0) {protoc 或 buf};
+\node[lab,anchor=north] at (3.4,0.0) {每個外掛產生一種};
+\end{tikzpicture}
+\end{figbox}
+\figcaption[一份 proto 產生的四樣東西]{四樣東西來自同一個檔案，所以文件不會和程式碼對不上。}
+
+proto 的內容和規格檔的對應：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{7.0cm}L@{}}
+\toprule
+\hd{proto} & \hd{規格檔} \\
+\midrule
+\endhead
+\code{service} 和 \code{rpc} & \code{paths} 底下的一個操作。\code{operationId} 是「service 的名字、底線、rpc 的名字」 \\*
+\code{get: "/v1/todos/{id}"} & path 和 HTTP method。\code{{id}} 變成 path 的參數，對應 request message 裡叫 \code{id} 的欄位 \\
+\code{body: "*"} & request 的 body 就是整個 message \\
+\code{body: "todo"} & body 只對應 message 裡的 \code{todo} 這個欄位 \\
+沒有寫 \code{body}（GET、DELETE） & path 以外的欄位都變成 query 的參數 \\
+response 的 \code{message} & \code{components.schemas} 裡的一個結構 \\*
+欄位上方的註解 & 欄位的 \code{description} \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+兩個實用的結果：
+
+\begin{itemize}
+  \item \textbf{寫好註解，就是在寫文件。}proto 的註解會變成文件裡的說明文字。
+  \item \textbf{標註同時決定了對外開放哪些 rpc。}沒有寫 \code{google.api.http} 的 rpc 只有 gRPC 可以呼叫，從 HTTP 打不到。
+\end{itemize}
+
+用 Kratos 的時候有哪些外掛、各自產生什麼，在\chref{ch:kratos-proto}{15}。
+
+\section{proto 的相容規則}
+
+gRPC 傳輸的資料裡只有欄位的編號和值，沒有欄位的名字。所以 gRPC 的合約是編號。JSON 則相反，傳的是名字。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}LL@{}}
+\toprule
+\hd{可以做} & \hd{不能做} \\
+\midrule
+\endhead
+新增欄位，用新的編號 & 改既有欄位的編號 \\*
+新增 rpc & 改既有欄位的型別 \\*
+停用欄位，並用 \code{reserved} 保留它的編號和名字 & 把停用的編號拿給新的欄位用 \\*
+改欄位的名字（只有 gRPC 在用的時候） & 改欄位的名字（有對外的 JSON 時，因為 JSON 用的是名字） \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+最後一列是同時提供兩種介面的代價：對 gRPC 安全的改動，對 JSON 不一定安全。
+
+這些規則的理由是新舊版本會同時在線上。部署是一台一台換的，換到一半的時候，新版的 server 會收到舊版 client 的 request，舊版的 server 也會收到新版 client 的。任何改動，都要讓新舊兩版能互相看懂。
+
+設計 proto 時的幾個習慣：
+
+\begin{itemize}
+  \item 每個 rpc 有自己的 request 和 response message，不共用，也不用空的 message。之後要加欄位，才有地方加。
+  \item 列表的 rpc 一樣要分頁。
+  \item 內部用的介面也要有版本，package 的名字帶著 \code{v1}。
+  \item 不要把 table 的結構直接當成 message。理由和\chref{ch:interface}{4}的 DTO、PO 分開相同。
+\end{itemize}
+
+\section{規格檔描述不了的事}
+
+規格檔描述的是形狀：有哪些 path、欄位是什麼型別。下面這些是行為上的約定，它只能用文字附註，沒辦法強制。
+
+\begin{itemize}
+  \item 簽名怎麼算、timestamp 可以差多久。
+  \item 哪些 request 可以重送、要不要帶 idempotency key。
+  \item 發生哪些錯誤時應該 retry、要等多久。
+  \item 每秒可以打幾次。
+\end{itemize}
+
+另外，從 proto 產生的規格檔通常不完整。預設只會有成功的 response，錯誤的格式不在裡面，也沒有任何關於認證的描述。這兩樣要用額外的標註補上，或是另外寫一份接入的文件。
+
+% ============================================================
+\blk{實測}
+
+看的是 Kratos 的工具產生的範本專案 \code{helloworld}，裡面是一個 Todo 的 service。它不在這個專案的目錄裡。這個實驗不寫程式，只對照手寫的 \code{api/todo/v1/todo.proto} 和產生出來的 \code{openapi.yaml}。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{6.0cm}L@{}}
+\toprule
+\hd{要確認的事} & \hd{看到的結果} \\
+\midrule
+\endhead
+寫了 \code{google.api.http} 的 rpc 有幾個，規格檔裡的操作有幾個 & 都是 7 個，一一對應 \\*
+\code{operationId} 的樣子 & service 的名字加 rpc 的名字，例如 \code{TodoService_CreateTodo} \\
+path 裡的變數對應哪個欄位 & \code*{/v1/todos/{id}} 的 \code{{id}} 對應 request message 的 \code{id} \\
+列表有沒有分頁 & 有。proto 的註解提到 \code{page_token} 和 \code{next_page_token}，也支援過濾和排序 \\
+規格檔是誰產生的 & Google 的 \code{protoc-gen-openapi} v0.7.1，輸出的是 OpenAPI 3.0.3 \\
+每個操作有哪些 response & 只有 \code{"200"}。錯誤的格式沒有寫進去 \\*
+有沒有認證或簽名的描述 & 沒有 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{一個 rpc 對應一個操作。}7 個有標註的 rpc，在規格檔裡就是 7 個操作，沒有多也沒有少。
+
+\textbf{安全的設計不會自己出現在文件裡。}產生出來的檔案完全沒有提到認證，錯誤的 response 也沒有。
+
+\textbf{範本的 path 不是命名的規範。}範本的寫法和\chref{ch:api-design}{5}建議的不一樣，它是用來展示功能的。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.0cm}LL@{}}
+\toprule
+\hd{操作} & \hd{範本裡的寫法} & \hd{\chref{ch:api-design}{5}建議的寫法} \\
+\midrule
+\endhead
+建立 & \code*{POST /v1/todos/create} & \code*{POST /v1/todos} \\*
+列表 & \code*{GET /v1/todos/list} & \code*{GET /v1/todos} \\*
+修改 & \code*{PUT /v1/todos/update}，實際上做的是部分更新 & \code*{PATCH /v1/todos/{id}} \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+% ============================================================
+\blk{常見誤解}
+
+\myth{OpenAPI 指的就是開放給外部的 API。}
+     {它也是一種檔案格式的名字。說到「OpenAPI 的設計」時，要先分清楚講的是文件的格式，還是開放平台。}
+
+\myth{文件寫好之後，改 API 時記得一起更新就好。}
+     {手動維護的文件早晚會和程式碼對不上。要讓兩者來自同一個來源，由工具產生。}
+
+\myth{要改 API，就去改 \code{openapi.yaml}。}
+     {用 definition first 的時候，它是產生出來的。要改的是 proto，再重新產生。}
+
+\myth{規格檔寫得完整，對方就知道怎麼接。}
+     {規格檔只有形狀。簽名、retry、rate limit 這些行為要另外寫。}
+
+\myth{從 proto 產生的規格檔是完整的。}
+     {實測的那一份只有成功的 response，沒有錯誤的格式，也沒有認證的描述。}
+
+\myth{proto 的欄位改名一定安全，因為傳輸時只用編號。}
+     {只對 gRPC 成立。同一份 proto 也對外提供 JSON 時，JSON 用的是名字，改名就是不相容的改動。}
+
+\myth{不再使用的欄位編號，可以拿給新的欄位用。}
+     {舊版的程式還會把那個編號當成原本的欄位。停用的編號要用 \code{reserved} 保留起來。}
+
+\myth{proto 只是給 gRPC 用的。}
+     {加上 \code{google.api.http} 的標註之後，同一份定義也可以產生 HTTP 的 route 和規格檔。}
+
+\myth{官方範本的 path 寫法，就是建議的命名方式。}
+     {範本用的是 \code{/v1/todos/create} 這種把動詞放進 path 的寫法。它是展示功能用的，不是規範。}
+
+% ============================================================
+\blk{延伸問答}
+
+\qa{Swagger 和 OpenAPI 是什麼關係？}
+   {Swagger 是這個格式原本的名字。從 3.0 版開始，規格改名為 OpenAPI。現在說 Swagger，通常指的是圍繞這個規格的工具，例如 Swagger UI。}
+
+\qa{只提供 HTTP、不用 gRPC 的時候，還需要 proto 嗎？}
+   {不一定。可以直接手寫 \code{openapi.yaml}，再從它產生 server 的程式碼，這也是 definition first。proto 的好處在同時需要 gRPC 和 HTTP 的時候最明顯：一份定義，兩種介面。}
+
+\qa{錯誤的格式和認證的方式，怎麼放進文件？}
+   {兩種做法。在 proto 裡加上產生工具認得的標註，讓它們出現在規格檔裡；或是另外寫一份接入的文件，說明簽名的算法、錯誤代碼的清單、retry 的規則。後者幾乎一定需要，因為這些內容有很多是規格檔表達不了的。}
+
+\qa{怎麼在上線前發現不相容的改動？}
+   {比對新舊兩版的定義。proto 和 OpenAPI 都有工具可以做這件事，適合放進 CI：有人刪了欄位、改了型別或重用了編號，就讓檢查失敗。}
+
+\qa{為什麼每個 rpc 都要有自己的 request 和 response message？}
+   {為了之後能加欄位。兩個 rpc 共用同一個 message 時，替其中一個加欄位，另一個也跟著多了一個用不到的欄位。直接回傳空的 message，之後想多回一點東西，就得換型別，那是不相容的改動。}
+
+\qa{改 proto 的時候，為什麼要假設新舊版本同時存在？}
+   {因為部署不是一瞬間完成的。機器一台一台換，換到一半時新舊兩版同時在處理 request，client 和 server 也不會同時更新。只加不改，是為了讓任何一種組合都能正常運作。}

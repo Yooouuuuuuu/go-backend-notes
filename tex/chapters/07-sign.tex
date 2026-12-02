@@ -1,0 +1,331 @@
+\chapter{安全（一）：簽名、timestamp、nonce}
+\label{ch:sign}
+
+\begin{gist}
+開放給外部的 API，呼叫者是你控制不了的程式，request 還要經過公開的網路。最基本的兩個問題是：這個 request 真的是那個接入方送的嗎？內容在路上有沒有被改過？
+
+做法是給每個接入方一組 AppKey 和 AppSecret。對方用 secret 對 request 的全部內容算出一個簽名，放在 header 一起送來；server 用同一個 secret 再算一次，結果一樣就通過。secret 本身不會在網路上傳。
+
+簽名擋不住重放：有人錄下一個合法的 request，原封不動再送一次，簽名還是對的。所以還要加上 timestamp 和 nonce。timestamp 擋掉很久以前的 request，nonce 保證同一個 request 只能用一次。
+\end{gist}
+
+% ============================================================
+\blk{原理}
+
+\section{要防什麼}
+
+安全的設計，就是針對每一種可能出問題的方式，各放一道檢查。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.0cm}P{5.4cm}LP{1.6cm}@{}}
+\toprule
+\hd{威脅} & \hd{例子} & \hd{對策} & \hd{在哪裡} \\
+\midrule
+\endhead
+竊聽 & 中間有人看到 request 的內容 & HTTPS & 本章 \\*
+冒用身分 & 別人假裝成某個合作夥伴 & AppKey，加上用 AppSecret 算的簽名 & 本章 \\
+竄改 & request 在途中被改了金額 & 簽名涵蓋 request 的全部內容 & 本章 \\
+重放 & 有人錄下合法的 request，原樣再送一次 & timestamp 加 nonce & 本章 \\
+重複執行 & 呼叫者 timeout 之後重送，同一筆訂單建了兩次 & idempotency key & \chref{ch:idem}{8} \\
+濫用 & 一個呼叫者把資源用光，或是程式寫錯一直打 & rate limit & \chref{ch:idem}{8} \\*
+越權 & 合法的呼叫者去讀別人的資料 & 權限的範圍、資料層級的授權 & 本章 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+重放和重複執行很容易混在一起。重放是攻擊者重送別人的 request，要拒絕。重複執行是合法的呼叫者自己重送，要接受，但不能執行第二次。
+
+\section{身分：兩種常見的做法}
+
+每個接入方會拿到一組 AppKey 和 AppSecret。AppKey 是公開的身分代號，AppSecret 是只有雙方知道的 secret。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}LL@{}}
+\toprule
+ & \hd{簽名（HMAC）} & \hd{token（OAuth2、JWT）} \\
+\midrule
+\endhead
+每個 request 帶什麼 & AppKey、timestamp、nonce、簽名 & 一個有期限的 token \\*
+secret 會不會在網路上傳 & 不會，只傳用 secret 算出來的簽名 & 換 token 的時候傳一次，之後傳 token \\
+能不能防竄改 & 能。內容被改，簽名就對不上 & 不能，要靠 HTTPS \\
+被攔截的後果 & 只能重放那一個 request，而且會被 nonce 擋下 & token 到期之前可以做任何事 \\
+接入的難度 & 比較高，呼叫者要正確地實作簽名 & 比較低 \\*
+常見於 & 金流、雲端服務、server 對 server 的開放平台 & 代表使用者操作的 API、手機和網頁的 client \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+以下講的是左邊這一種。
+
+\section{簽名怎麼算}
+
+雙方先約定一個「要簽的字串」怎麼組，再用 AppSecret 對它算 HMAC-SHA256。這份筆記的實驗用六行組成：
+
+\begin{codeout}
+POST                          HTTP method
+/v1/orders                    path
+sku=A1                        query（沒有的話是空的一行）
+1795440000                    timestamp，單位是秒
+9f2c1a7b                      nonce
+e3b0c44298fc1c14...           body 的 SHA-256，十六進位
+\end{codeout}
+
+六行用換行接起來，算出來的結果轉成十六進位，和其他的資訊一起放在 header：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}L@{}}
+\toprule
+\hd{header} & \hd{內容} \\
+\midrule
+\endhead
+\code{X-App-Key} & 身分代號 \\*
+\code{X-Timestamp} & 送出 request 的時間 \\*
+\code{X-Nonce} & 這個 request 專用的隨機字串 \\*
+\code{X-Signature} & 簽名 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+server 收到之後，用 AppKey 查出對應的 AppSecret，用同樣的方式算一次，比對兩個結果。計算的部分只有幾行：
+
+\begin{codego}
+func sign(secret, method, path, query, ts, nonce string, body []byte) string {
+    sum := sha256.Sum256(body)
+    msg := strings.Join([]string{
+        method, path, query, ts, nonce, hex.EncodeToString(sum[:]),
+    }, "\n")
+    mac := hmac.New(sha256.New, []byte(secret))
+    mac.Write([]byte(msg))
+    return hex.EncodeToString(mac.Sum(nil))
+}
+\end{codego}
+
+\section{簽名的設計細節}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{5.6cm}L@{}}
+\toprule
+\hd{做法} & \hd{原因} \\
+\midrule
+\endhead
+method、path、query、body 全部簽進去 & 有任何一個沒簽到，攻擊者就可以改那個部分而不被發現 \\*
+timestamp 和 nonce 也簽進去 & 否則攻擊者可以換掉它們，繞過防重放 \\
+body 先算 hash，再放進要簽的字串 & body 可能很大，也可能有換行。算過 hash 之後長度固定 \\
+簽的是 body 原始的 bytes & 把 JSON 解析之後再輸出，欄位的順序和空白可能改變，簽名就對不上 \\*
+比對時用 \code{hmac.Equal} & 一般的字串比對，遇到第一個不同的字元就停，花的時間會洩漏猜對了幾個字 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+因為要用原始的 body，驗簽必須在 body 被解析之前做。body 是只能讀一次的 stream，驗簽讀完之後，要用同樣的內容做一個新的放回去，後面的 handler 才讀得到。讀之前還要先限制大小：
+
+\begin{codego}
+r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 最多 1 MB
+body, err := io.ReadAll(r.Body)
+// ... 用 body 驗簽 ...
+r.Body = io.NopCloser(bytes.NewReader(body)) // 放回去，給後面的 handler 讀
+\end{codego}
+
+沒有上限的話，有人送一個非常大的 body，就能把 server 的記憶體用光，因為驗簽必須把整個 body 讀進來。
+
+\section{防止重放：timestamp 加 nonce}
+
+簽名只能證明「這個 request 是合法的人產生的」，不能證明「這是他這一次送的」。攻擊者攔截到一個轉帳的 request，原樣再送一次，簽名仍然是對的。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.2cm}LP{4.4cm}@{}}
+\toprule
+\hd{檢查} & \hd{做法} & \hd{擋住什麼} \\
+\midrule
+\endhead
+timestamp & 和 server 的時間相差超過一段時間就拒絕，常見的是 5 分鐘 & 很久以前錄下來的 request \\*
+nonce & 每個 nonce 只能用一次。第一次出現時記進 Redis，再出現就拒絕 & 5 分鐘以內的重送 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+兩個要一起用。只有 timestamp，5 分鐘以內還是可以重放。只有 nonce，server 要永遠記住所有用過的 nonce。兩個都有的時候，nonce 只要記到 timestamp 容許的範圍結束就可以刪掉，所以 nonce 在 Redis 裡的 TTL 設成和那個範圍一樣長。
+
+記 nonce 只用一個 Redis 指令：不存在才寫入，同時設定 TTL。
+
+\begin{codego}
+key := "nonce:" + appKey + ":" + nonce
+ok, err := rdb.SetNX(ctx, key, 1, 5*time.Minute).Result()
+// err 不是 nil：Redis 出問題
+// ok 是 false：這個 nonce 用過了
+\end{codego}
+
+這個指令是 atomic 的：兩個一樣的 request 同時到，只有一個會寫入成功。如果拆成「先查有沒有，沒有再寫」，兩個都會查到沒有，兩個都通過。key 裡要有 AppKey，不同的接入方才不會互相影響。
+
+\section{檢查的順序}
+
+\begin{figbox}
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  >={Stealth[length=2.2mm,width=1.7mm]},
+  st/.style={draw=accent,line width=0.6pt,rounded corners=2.5pt,fill=accentlight,minimum width=2.55cm,minimum height=1.05cm,align=center,inner sep=2pt},
+  ok/.style={draw=muted,line width=0.6pt,rounded corners=2.5pt,fill=white,minimum width=1.9cm,minimum height=1.05cm,align=center},
+  lab/.style={font=\sffamily\scriptsize,text=muted,inner sep=2pt,align=center},
+]
+\node[st] (A) at (0,0)     {\textbf{1. AppKey}\\{\scriptsize 查得到嗎}};
+\node[st] (B) at (3.3,0)   {\textbf{2. timestamp}\\{\scriptsize 5 分鐘以內嗎}};
+\node[st] (C) at (6.6,0)   {\textbf{3. 簽名}\\{\scriptsize 重算之後一樣嗎}};
+\node[st] (D) at (9.9,0)   {\textbf{4. nonce}\\{\scriptsize Redis：用過了嗎}};
+\node[ok] (H) at (12.95,0) {\textbf{handler}};
+\foreach \a/\b in {A/B,B/C,C/D,D/H} { \draw[->,accent,line width=0.9pt] (\a.east) -- (\b.west); }
+\foreach \n/\t in {A/{401\\INVALID\_SIGNATURE},B/{401\\TIMESTAMP\_EXPIRED},C/{401\\INVALID\_SIGNATURE},D/{401\\REPLAYED}} {
+  \draw[->,muted,line width=0.8pt,densely dashed] (\n.south) -- ++(0,-0.55);
+  \node[lab,anchor=north] at ($(\n.south)+(0,-0.55)$) {\t};
+}
+\end{tikzpicture}
+\end{figbox}
+\figcaption[驗證 request 的四道檢查]{四道檢查。只有最後一道會用到 Redis。}
+
+順序的原則是：便宜的放前面，要用到 Redis 的放最後。
+
+\begin{itemize}
+  \item \textbf{先驗簽，再記 nonce。}反過來的話，沒有 secret 的人也可以一直往 Redis 寫資料，還可以故意占掉別人正要用的 nonce。
+  \item \textbf{驗簽要盡量靠外層。}越早擋掉不合法的 request，浪費的資源越少。有 API Gateway 的話，通常放在 Gateway。
+  \item \textbf{不需要驗簽的 path 用白名單列出來。}例如 health check。預設是全部都要驗，漏了設定時是多擋，不是沒擋。
+\end{itemize}
+
+通過之後，把驗證過的身分放進 ctx（\chref{ch:context}{3}），後面的 rate limit、權限檢查和 handler 都從 ctx 拿，不再相信 header 裡的值。
+
+\section{失敗的時候對外說什麼}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{5.4cm}P{4.2cm}L@{}}
+\toprule
+\hd{情況} & \hd{對外的 response} & \hd{理由} \\
+\midrule
+\endhead
+少了 header、AppKey 不存在、secret 錯誤、內容被改過 & 一律是 401，同一個代碼、同一句訊息 & 不讓對方用 response 試出哪些 AppKey 是真的 \\*
+timestamp 超出範圍 & 401，有自己的代碼 & 通常是對方的時鐘不準，告訴他沒有風險 \\*
+nonce 重複 & 401，有自己的代碼 & 能走到這一步，表示簽名已經是對的 \\*
+Redis 出問題，沒辦法檢查 nonce & 503 & 見下一節 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+真正的原因寫在 server 的 log 裡，連同 request id。除錯的資訊留在自己這邊，不給對方探測的線索。
+
+\section{Redis 掛掉的時候}
+
+檢查 nonce 需要 Redis。Redis 出問題的時候有兩個選擇：放行，或是拒絕。
+
+安全的檢查要選拒絕，回 503。如果選放行，攻擊者只要想辦法讓 Redis 變慢或掛掉，防重放就失效了。這和 cache 相反：cache 壞了可以直接去查 DB，結果只是慢一點；安全的檢查壞了不能跳過。兩種情況的比較在\chref{ch:redis-other}{22}。
+
+\section{其他的防線}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.4cm}L@{}}
+\toprule
+\hd{項目} & \hd{說明} \\
+\midrule
+\endhead
+HTTPS & 基本條件。簽名防的是竄改和冒用，不防竊聽 \\*
+secret 的保存 & server 要拿得到原本的 secret 才能算簽名，所以不能像使用者的密碼那樣只存 hash。要加密保存，或放在專門管理 secret 的服務裡 \\
+secret 的更換 & 讓一個 AppKey 同時有新舊兩組 secret 有效一段時間，對方才能不停機地切換 \\
+權限的範圍 & 每個 AppKey 只能呼叫被授權的那些 API \\
+資料層級的授權 & 這個接入方能不能看這一筆訂單。要查了資料才知道，所以放在 business logic \\
+IP 白名單 & server 對 server 的情況可以再加一層 \\*
+稽核的 log & 記錄誰在什麼時候呼叫了什麼、結果如何，連同 request id \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+用 Kratos 的時候，這些檢查各自放在哪一層，在\chref{ch:kratos-security}{16}。
+
+% ============================================================
+\blk{實測}
+
+程式是 \code{open/02-secure/main.go}，需要 Redis。timestamp 容許的範圍和 nonce 的 TTL 都是 5 分鐘。client 是 \code{open/call}，它會算簽名，也可以用參數模擬各種攻擊。
+
+\begin{tbl}[八種情況]
+\begin{xltabular}{\linewidth}{@{}P{0.5cm}P{4.6cm}P{4.6cm}L@{}}
+\toprule
+ & \hd{情況} & \hd{對外的 response} & \hd{server 的 log} \\
+\midrule
+\endhead
+1 & \code{/healthz}，在白名單裡 & 200 & 沒有紀錄，直接放行 \\*
+2 & 沒有帶簽名 & 401 \code{INVALID_SIGNATURE} & 缺少必要的 header \\
+3 & 正確的簽名 & 200，內容裡有 \code{"app":"demo"} & demo 建立訂單 1 \\
+4 & secret 錯誤 & 401 \code{INVALID_SIGNATURE} & 簽名不符 \\
+5 & 不存在的 AppKey & 401 \code{INVALID_SIGNATURE} & 不認得的 AppKey \\
+6 & 簽好之後，內容被換掉 & 401 \code{INVALID_SIGNATURE} & 簽名不符 \\
+7 & timestamp 是 10 分鐘以前 & 401 \code{TIMESTAMP_EXPIRED} & timestamp 相差 10 分鐘 \\*
+8 & 同一個 request 原樣送三次 & 200、401、401，後兩次是 \code{REPLAYED} & 建立訂單 2，接著兩次 nonce 重複 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{對外不區分原因。}第 2、4、5、6 這四種情況，對外的 response 完全一樣，只有 server 的 log 知道差別。
+
+\textbf{竄改會被抓到。}第 6 種的簽名本身是合法的，只是內容被換掉了。要簽的字串最後一行是 body 的 SHA-256，內容一變，簽名就對不上。
+
+\textbf{擋下重放的是 nonce。}第 8 種的三次 request 一個 byte 都沒有差，簽名三次都正確。擋下後兩次的是 nonce，所以只建立了一筆訂單。
+
+\textbf{被拒絕的 request 沒有碰到 handler。}它們在驗簽的那一層就結束了。
+
+\textbf{Redis 裡只有 2 筆 nonce。}總共送了 10 個 request，只有通過驗簽的那兩個寫了 Redis。這是檢查順序的效果：用到 Redis 的放最後，沒有 secret 的人寫不進去。
+
+\textbf{nonce 的 TTL 是 287 秒。}也就是 5 分鐘減掉已經過去的 13 秒。時間一到它會自己消失。
+
+\textbf{驗證過的身分傳得到 handler。}第 3 種的 response 裡有 \code{"app":"demo"}，這個值是驗簽的那一層放進 ctx，handler 再從 ctx 拿出來的。
+
+% ============================================================
+\blk{常見誤解}
+
+\myth{有 HTTPS 了，就不需要簽名。}
+     {HTTPS 保護的是傳輸的過程，不證明呼叫者是誰。而且 request 到了 load balancer 或 Gateway 就被解開，之後在內部是明文。簽名可以一路驗到 service。}
+
+\myth{簽名就是加密。}
+     {簽名證明「誰送的」和「沒有被改過」，內容還是看得到。加密是讓內容看不到。所以簽名要搭配 HTTPS。}
+
+\myth{有簽名，就不怕 request 被別人重送。}
+     {原樣重送的 request，簽名還是對的。要靠 timestamp 和 nonce。}
+
+\myth{timestamp 和 nonce 選一個用就夠了。}
+     {只有 timestamp，容許的範圍之內還是可以重放。只有 nonce，就要永遠保存所有用過的 nonce。}
+
+\myth{驗簽失敗時，應該告訴對方是哪裡錯，方便他除錯。}
+     {「AppKey 不存在」和「簽名錯誤」如果分得出來，攻擊者就能試出哪些 AppKey 是真的。原因只寫在 server 的 log。}
+
+\myth{AppSecret 和使用者的密碼一樣，存 hash 就好。}
+     {server 要用原本的 secret 才算得出簽名，只存 hash 就沒辦法驗。要用可以還原的方式加密保存。}
+
+\myth{可以先把 body 解析成物件，驗簽時再轉回 JSON。}
+     {轉回去之後，欄位的順序和空白可能和原本不同，簽名會對不上。要簽原始的 bytes。}
+
+\myth{nonce 可以先查有沒有用過，沒有再寫進去。}
+     {兩個一樣的 request 同時到，兩個都會查到沒有。要用「不存在才寫入」這一個 atomic 的指令。}
+
+\myth{先記 nonce 再驗簽，結果是一樣的。}
+     {那樣的話，沒有 secret 的人也能往 Redis 寫資料。實測送了 10 個 request，只有通過驗簽的 2 個寫了 Redis。}
+
+\myth{Redis 掛了，先放行比較不影響服務。}
+     {安全的檢查壞了不能跳過，否則讓 Redis 掛掉就能繞過防重放。要拒絕，回 503。}
+
+% ============================================================
+\blk{延伸問答}
+
+\qa{client 和 server 的時間不一樣怎麼辦？}
+   {所以 timestamp 才要容許幾分鐘的誤差。因為時間被拒絕時，在 response 裡帶上 server 現在的時間，對方就能校正。}
+
+\qa{timestamp 容許的範圍要設多長？}
+   {太短，時鐘稍微不準或網路慢一點的呼叫者會一直被拒絕。太長，要記住的 nonce 就多，被重放的空間也大。常見的是 5 分鐘。nonce 的 TTL 要和它一樣長。}
+
+\qa{簽名和 token 怎麼選？}
+   {server 對 server、金額或資料比較敏感的 API，用簽名：secret 不上網路，每個 request 都防竄改。代表使用者操作、client 是手機或瀏覽器的 API，用 token：client 保不住長期的 secret，而且需要使用者授權的流程。}
+
+\qa{為什麼驗簽要在 body 被解析之前做？}
+   {因為驗簽要用 body 原始的 bytes。解析成物件之後就拿不回原本的 bytes 了。所以它要放在最外面、還看得到原始 HTTP request 的那一層，或是更前面的 API Gateway。}
+
+\qa{query 的參數順序不同，簽名會不會不一樣？}
+   {會。雙方要對「要簽的字串」有完全相同的組法，包括 query 怎麼排、要不要做 URL 編碼。常見的規定是參數按照名字排序之後再接起來。這些規則要寫進接入的文件，最好附上可以直接對照的範例。}
+
+\qa{怎麼更換 AppSecret 而不讓對方停機？}
+   {讓同一個 AppKey 在一段時間內有兩組有效的 secret。驗簽時兩組都試，任何一組對了就通過。對方換好之後，再把舊的那一組停掉。}
+
+\qa{白名單應該列「要驗簽的 path」還是「不用驗簽的 path」？}
+   {列不用驗簽的。預設全部保護，例外才列出來。這樣新增 API 忘了設定時，結果是它被保護了；反過來的話，結果是它沒有被保護。}

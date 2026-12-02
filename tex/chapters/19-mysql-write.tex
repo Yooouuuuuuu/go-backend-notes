@@ -1,0 +1,355 @@
+\chapter{MySQL：同時寫入}
+\label{ch:mysql-write}
+
+\begin{gist}
+「先讀出來、在程式裡判斷、再寫回去」這種寫法，在有很多 request 同時進來的時候會出錯：好幾個 request 讀到同一個舊的值，各自都判斷可以，然後都寫了進去。扣庫存時的結果就是賣超過。
+
+正確性要由所有 instance 共用的那個地方保證，也就是 DB。最簡單的做法是把檢查和修改寫在同一個 \code{UPDATE} 裡，再看影響了幾個 row。需要先讀出來做複雜判斷的時候，用 transaction 加上 \code{SELECT ... FOR UPDATE}，把那個 row 鎖到 commit 為止。「不能有兩筆」這種規則，交給 unique index。
+\end{gist}
+
+% ============================================================
+\blk{原理}
+
+\section{先讀後寫為什麼會出錯}
+
+\begin{codego}
+// 錯誤的寫法
+var qty int
+db.QueryRowContext(ctx, "SELECT qty FROM stock WHERE id = ?", id).Scan(&qty)
+if qty <= 0 {
+    return soldOut
+}
+db.ExecContext(ctx, "UPDATE stock SET qty = ? WHERE id = ?", qty-1, id)
+\end{codego}
+
+庫存剩 1 的時候，50 個 request 同時執行到第一個查詢，全部讀到 1，全部判斷還有貨，然後各自寫入。檢查和修改是兩個步驟，中間沒有任何東西擋著。
+
+這和\chref{ch:idem}{8}的 idempotency 是同一類問題：「先查有沒有、沒有再寫」在同時進來的 request 面前是無效的。
+
+在程式裡加 lock 解決不了。\code{sync.Mutex} 只管得到同一個 process；service 有兩個 instance，就有兩把互不相干的 lock。
+
+\section{做法一：把檢查寫進 \code{UPDATE}}
+
+\begin{codego}
+res, err := db.ExecContext(ctx,
+    "UPDATE stock SET qty = qty - 1 WHERE id = ? AND qty > 0", id)
+if err != nil {
+    return err
+}
+if n, _ := res.RowsAffected(); n == 0 {
+    return kerrors.Conflict("SOLD_OUT", "sold out") // 沒有 row 被改：已經賣完
+}
+return nil
+\end{codego}
+
+條件寫在 \code{WHERE} 裡，減的動作寫成 \code{qty = qty - 1}，由 MySQL 用當下的值去算。MySQL 修改一個 row 之前會先鎖住它，所以同一時間只有一個 \code{UPDATE} 在改這個 row；輪到下一個的時候，它看到的是已經減過的值。
+
+結果用 \code{RowsAffected} 判斷：1 表示成功，0 表示條件不成立。
+
+這種寫法只要一次來回，lock 只持有這一個 SQL 的時間。單純的加減、狀態的轉換，都優先用它：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.4cm}L@{}}
+\toprule
+\hd{用途} & \hd{SQL} \\
+\midrule
+\endhead
+扣庫存 & \code*{UPDATE stock SET qty = qty - 1 WHERE id = ? AND qty > 0} \\*
+扣餘額 & \code*{UPDATE account SET balance = balance - ? WHERE id = ? AND balance >= ?} \\*
+改狀態 & \code*{UPDATE orders SET status = 'paid' WHERE id = ? AND status = 'pending'} \\*
+搶一筆工作 & \code*{UPDATE outbox SET status = 'sending' WHERE id = ? AND status = 'pending'} \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+改狀態的那一種，讓「付款的通知收到兩次」只會生效一次。搶工作的那一種是\chref{ch:reliability}{11}的 outbox 用的：好幾個 worker 搶同一筆，只有一個的 \code{RowsAffected} 是 1。
+
+\section{做法二：transaction 加上 \code{FOR UPDATE}}
+
+判斷比較複雜、沒辦法寫進一個 \code{WHERE} 的時候，先把 row 鎖住再讀：
+
+\begin{codego}
+tx, err := db.BeginTx(ctx, nil)
+if err != nil {
+    return err
+}
+defer tx.Rollback() // commit 之後再呼叫沒有作用，所以可以無條件 defer
+
+var qty int
+err = tx.QueryRowContext(ctx,
+    "SELECT qty FROM stock WHERE id = ? FOR UPDATE", id).Scan(&qty)
+if err != nil {
+    return err
+}
+if qty <= 0 {
+    return soldOut
+}
+if _, err := tx.ExecContext(ctx,
+    "UPDATE stock SET qty = qty - 1 WHERE id = ?", id); err != nil {
+    return err
+}
+return tx.Commit()
+\end{codego}
+
+\code{FOR UPDATE} 會鎖住查到的 row，直到 transaction 結束。其他的 transaction 想鎖同一個 row，就要等。所以從讀到寫的這段時間，只有自己看得到、改得到這個 row。
+
+代價是每個 transaction 要來回四次：開始、查詢、修改、commit；而且 lock 從查詢一直持有到 commit。
+
+\code{WHERE} 的條件要用得到 index。用不到的話，MySQL 要掃過很多 row，掃到的都會被鎖住，等於鎖了一大片。
+
+\section{做法三：用版本號檢查}
+
+另一種不持有 lock 的做法：table 多一個 \code{version} 欄位，讀的時候一起讀出來，寫的時候檢查它沒有變。
+
+\begin{codego}
+// 讀出 qty 和 version，在程式裡判斷之後：
+res, _ := db.ExecContext(ctx,
+    "UPDATE stock SET qty = ?, version = version + 1 WHERE id = ? AND version = ?",
+    newQty, id, version)
+if n, _ := res.RowsAffected(); n == 0 {
+    // 讀完之後有別人改過：重新讀一次再試，或是回 error
+}
+\end{codego}
+
+這叫 optimistic lock：假設多半不會衝突，衝突了再重來。它其實是做法一的變形，檢查的條件換成了版本號。
+
+\begin{tbl}[三種做法的比較]
+\begin{xltabular}{\linewidth}{@{}P{2.6cm}LLL@{}}
+\toprule
+ & \hd{條件寫進 \code{UPDATE}} & \hd{\code{FOR UPDATE}} & \hd{版本號} \\
+\midrule
+\endhead
+來回的次數 & 1 & 4 & 2，衝突時更多 \\*
+lock 持有多久 & 一個 SQL & 從查詢到 commit & 一個 SQL \\
+衝突時 & 條件不成立，直接知道結果 & 排隊等 lock & 重新讀、重新試 \\
+適合 & 加減、狀態的轉換 & 要先讀出來做複雜的判斷，或是要同時改好幾個 row & 衝突很少；或是讀和寫之間隔了很久，例如使用者編輯表單 \\*
+不適合 & 判斷沒辦法寫成 \code{WHERE} & 很多人搶同一個 row，而且 transaction 很長 & 很多人搶同一個 row，會一直重試 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{unique index：不能有兩筆}
+
+「同一個使用者名稱只能有一個」「同一筆訂單只能付一次」這種規則，不要用「先查有沒有、沒有再新增」。直接建立 unique index，然後新增；重複的那一筆 MySQL 會拒絕，error 的編號是 1062。
+
+\begin{codego}
+_, err := db.ExecContext(ctx, "INSERT INTO users (name) VALUES (?)", name)
+var me *mysql.MySQLError
+if errors.As(err, &me) && me.Number == 1062 {
+    return kerrors.Conflict("NAME_TAKEN", "name already exists")
+}
+\end{codego}
+
+這是\chref{ch:idem}{8}說的最後一道防線。Redis 裡的 idempotency key 處理絕大多數的重複，而且能回上一次的結果；但是它有 TTL，Redis 也可能掉資料。unique index 保證最壞的情況下，DB 裡也不會有兩筆。
+
+unique index 可以由好幾個欄位組成，例如「接入方、對方的訂單編號」。
+
+\section{transaction 的寫法}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{5.2cm}L@{}}
+\toprule
+\hd{要注意的} & \hd{說明} \\
+\midrule
+\endhead
+transaction 裡的每個 SQL 都用 \code{tx} 執行 & 用成 \code{db}，那個 SQL 會從 pool 另外拿一條連線，不在 transaction 裡 \\*
+\code{BeginTx} 之後馬上 \code*{defer tx.Rollback()} & 任何一個 \code{return} 都會 rollback。忘記的話，連線不會還給 pool，lock 也不會釋放 \\
+transaction 從頭到尾占著一條連線 & 裡面不要呼叫其他的 service、不要做慢的計算 \\
+越短越好 & lock 要到 commit 才釋放。transaction 越長，別人等得越久 \\*
+ctx 結束時會自動 rollback & \code{BeginTx} 拿到的 ctx 被取消或到期，\code{database/sql} 會 rollback 這個 transaction \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{把 transaction 放進 ctx}
+
+\chref{ch:kratos-layout}{12}說過：transaction 的範圍由 biz 決定，但 biz 不能碰 \code{*sql.Tx}。data 層的實作是這樣：
+
+\begin{codego}
+type txKey struct{}
+
+func (d *Data) InTx(ctx context.Context, fn func(ctx context.Context) error) error {
+    tx, err := d.db.BeginTx(ctx, nil)
+    if err != nil {
+        return err
+    }
+    defer tx.Rollback()
+    if err := fn(context.WithValue(ctx, txKey{}, tx)); err != nil {
+        return err
+    }
+    return tx.Commit()
+}
+
+// repo 的 method 用它決定 SQL 要交給誰執行
+func (d *Data) conn(ctx context.Context) querier {
+    if tx, ok := ctx.Value(txKey{}).(*sql.Tx); ok {
+        return tx
+    }
+    return d.db
+}
+\end{codego}
+
+\code{querier} 是一個自己定義的小 interface，列出 \code{ExecContext}、\code{QueryContext}、\code{QueryRowContext} 這三個 method。\code{*sql.DB} 和 \code{*sql.Tx} 都有這三個 method，所以兩個都符合。repo 的 method 一律寫成 \code{r.data.conn(ctx).ExecContext(ctx, ...)}，它不用知道自己是不是在 transaction 裡。
+
+這是\chref{ch:context}{3}說的例外：一般不把依賴放進 ctx，但 transaction 確實只屬於這一次的操作，而且要穿過好幾個 repo。
+
+\section{isolation level 與 lock}
+
+MySQL 的 InnoDB 預設的 isolation level 是 \code*{REPEATABLE READ}。和這一章有關的行為：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.4cm}L@{}}
+\toprule
+\hd{操作} & \hd{行為} \\
+\midrule
+\endhead
+一般的 \code{SELECT} & 不加 lock。讀到的是 transaction 開始時的快照，別人之後 commit 的修改看不到 \\*
+\code*{SELECT ... FOR UPDATE} & 加上 lock，而且讀的是最新的資料，不是快照 \\*
+\code{UPDATE}、\code{DELETE} & 鎖住要改的 row，讀的也是最新的資料 \\*
+lock 什麼時候釋放 & transaction 結束的時候。不是那個 SQL 執行完的時候 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+第一點說明了為什麼在 transaction 裡先讀後寫仍然會出錯：一般的 \code{SELECT} 不會擋住別人，兩個 transaction 可以讀到同一個值。要加上 \code{FOR UPDATE} 才會互相排隊。
+
+isolation level 有四個，由鬆到嚴是 \code*{READ UNCOMMITTED}、\code*{READ COMMITTED}、\code*{REPEATABLE READ}、\code{SERIALIZABLE}。越嚴格，同一個 transaction 裡看到的資料越穩定，互相等待的情況也越多。多數的 service 用預設的，或是 \code*{READ COMMITTED}。
+
+\section{deadlock 與等 lock 太久}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.4cm}LL@{}}
+\toprule
+ & \hd{deadlock} & \hd{等 lock 太久} \\
+\midrule
+\endhead
+怎麼發生 & 兩個 transaction 用相反的順序鎖兩個 row，互相等對方 & 一個 transaction 持有 lock 很久，別人一直等 \\*
+MySQL 的處理 & 馬上發現，選一個 rollback & 等到超過設定的時間，讓等的那個 SQL 失敗 \\
+error 的編號 & 1213 & 1205 \\
+怎麼避免 & 所有的程式都用同樣的順序鎖，例如照 ID 由小到大 & transaction 寫短；\code{WHERE} 用得到 index \\*
+發生之後 & 整個 transaction 重新做一次 & 重新做，或是回 error \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+deadlock 在同時寫入很多的系統裡沒辦法完全避免，所以程式要能處理 1213：把整個 transaction 重新執行。這也是 transaction 要包在一個 function 裡的理由之一，重試的時候再呼叫一次就好。
+
+\section{所有人搶同一個 row}
+
+上面的做法保證了正確，但是沒有讓它變快。所有的寫入都要改同一個 row，就只能一個接一個。熱門商品的搶購，瓶頸就在這裡。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.6cm}L@{}}
+\toprule
+\hd{做法} & \hd{說明} \\
+\midrule
+\endhead
+先擋掉大部分的 request & 庫存只有 100，就不需要讓一萬個 request 都進到 DB。在前面用 rate limit，或是用 Redis 先扣，通過的才進 DB \\*
+排隊 & request 先進 queue，由少數的 worker 依序扣。API 先回「處理中」，結果用查詢或 Webhook 通知（\chref{ch:webhook}{10}） \\*
+把一個 row 拆成好幾個 & 把庫存分成幾份，各自一個 row，request 分散到不同的 row \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+不論前面怎麼擋，最後寫進 DB 的那一步，仍然要用這一章的寫法。
+
+% ============================================================
+\blk{實測}
+
+程式是 \code{store/06-stock}，環境和\chref{ch:mysql-pool}{18}相同。庫存是 100，用 50 個同時的連線送出 300 個購買的 request。正確的結果是剛好賣出 100 個，另外 200 個得到「已經賣完」的 409。三種寫法各跑一次。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.6cm}LLL@{}}
+\toprule
+ & \hd{先讀後寫} & \hd{條件寫進 \code{UPDATE}} & \hd{\code{FOR UPDATE}} \\
+\midrule
+\endhead
+200 的數量 & 149 & 100 & 100 \\*
+409 的數量 & 151 & 200 & 200 \\
+最後的庫存 & — & 0，賣出 100 & 0，賣出 100 \\
+全部完成的時間 & 695 ms & 386 ms & 443 ms \\*
+p50 & 1 ms & 3 ms & 9 ms \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{先讀後寫多賣了 49 個。}100 個的庫存賣出了 149 個。49 剛好是同時的數量減 1：庫存剩 1 的時候，50 個同時在執行的 request 都讀到 1，都判斷還有貨。所以多賣的數量大約等於同時進來的 request 數，流量越大，賣超過越多。
+
+\textbf{另外兩種都剛好賣出 100 個。}
+
+\textbf{\code{FOR UPDATE} 比較慢。}總時間多了大約 15\%，p50 是 3 倍。它每一次要來回四次，而且 lock 持有得比較久。
+
+\textbf{三種寫法的 p95 都在 180 到 265 ms，遠高於 p50。}慢的是前面成功買到的那些 request：它們都要改同一個 row，只能一個接一個。賣完之後的 request 不用寫入，所以很快。
+
+先讀後寫的 695 ms 不能直接和另外兩個比較。它是程式啟動之後的第一輪，pool 裡還沒有連線；而且它多做了 49 次寫入。
+
+\code{store/01-crud} 的 \code{name} 欄位有 unique index：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{5.2cm}L@{}}
+\toprule
+\hd{做了什麼} & \hd{結果} \\
+\midrule
+\endhead
+新增 \code{alice} & 成功，\code{id} 是 1 \\*
+再新增一次 \code{alice} & MySQL 回 1062，data 層轉成 409 \code{NAME_TAKEN} \\*
+接著新增另一個名稱 & 成功，\code{id} 是 3，不是 2 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{失敗的新增也會用掉一個 ID。}auto increment 的值在嘗試新增的時候就取走了，失敗也不會還回去。所以 ID 會跳號，不能假設它是連續的，也不能用它來算資料的筆數。
+
+% ============================================================
+\blk{常見誤解}
+
+\myth{先查一下有沒有庫存，有再扣，邏輯上沒有問題。}
+     {同時進來的 request 會讀到同一個值。實測 100 個的庫存賣出了 149 個。}
+
+\myth{在程式裡加一個 \code{sync.Mutex} 就安全了。}
+     {它只管得到一個 process。有兩個 instance 就沒有用。正確性要由 DB 保證。}
+
+\myth{把先讀後寫包在 transaction 裡就不會出錯。}
+     {一般的 \code{SELECT} 不加 lock，兩個 transaction 可以讀到同一個值。要加上 \code{FOR UPDATE}，或是把條件寫進 \code{UPDATE}。}
+
+\myth{\code{UPDATE} 沒有回傳 error，就表示改到了。}
+     {條件不成立的時候，它成功地改了 0 個 row。要看 \code{RowsAffected}。}
+
+\myth{新增之前先查有沒有重複，就不需要 unique index。}
+     {兩個同時的 request 都會查到「沒有」。只有 unique index 保證不會有兩筆。}
+
+\myth{lock 在那個 SQL 執行完就釋放了。}
+     {要到 transaction 結束才釋放。所以 transaction 裡不要做慢的事。}
+
+\myth{用了 \code{FOR UPDATE}，只會鎖住那一個 row。}
+     {條件用不到 index 的時候，掃過的 row 都會被鎖住。}
+
+\myth{deadlock 表示程式寫錯了，應該讓它不會發生。}
+     {可以降低，沒辦法完全避免。程式要能處理 1213，把 transaction 重新執行。}
+
+\myth{auto increment 的 ID 是連續的。}
+     {失敗的新增、rollback 的 transaction 都會用掉號碼。實測第二筆成功的資料，ID 是 3。}
+
+\myth{在 transaction 裡用 \code{db} 還是 \code{tx} 執行 SQL，結果一樣。}
+     {用 \code{db} 的那個 SQL 走的是另一條連線，不在 transaction 裡，rollback 也不會復原它。}
+
+% ============================================================
+\blk{延伸問答}
+
+\qa{怎麼防止庫存賣超過？}
+   {不要先讀再寫。把條件寫進 \code{UPDATE} 的 \code{WHERE}，例如 \code*{qty > 0}，再看 \code{RowsAffected} 是不是 1。檢查和扣減在同一個 SQL 裡，由 DB 的 row lock 保證。要先讀出來做複雜判斷的時候，才用 transaction 加 \code{FOR UPDATE}。}
+
+\qa{什麼時候用 \code{FOR UPDATE}，什麼時候用版本號？}
+   {看衝突多不多，以及讀和寫之間隔多久。很多人搶同一筆、而且馬上就寫回去，用 \code{FOR UPDATE} 排隊比較有效率，用版本號會一直重試。衝突很少，或是讀和寫之間隔了使用者的操作時間，用版本號；你不能為了等一個人填表單，把 row 鎖住幾分鐘。}
+
+\qa{用 Redis 先扣庫存，可以不用 DB 的檢查嗎？}
+   {不行。Redis 可以擋掉絕大部分搶不到的 request，讓 DB 只處理有機會成功的那些。但是 Redis 的資料可能掉、可能和 DB 不一致。最後寫進 DB 的那一步，仍然要用條件寫進 \code{UPDATE} 的寫法，那才是最後的保證。}
+
+\qa{transaction 裡需要呼叫另一個 service，怎麼辦？}
+   {不要放在 transaction 裡面。它會讓連線和 lock 被占住，時間由別人的 service 決定；而且對方成功、自己 rollback 的話，兩邊就不一致了。把要做的事當成一筆資料，寫進同一個 transaction 的 outbox，commit 之後再由背景的 worker 去呼叫（\chref{ch:reliability}{11}）。}
+
+\qa{好幾個 worker 要從同一張 table 拿工作，怎麼不拿到同一筆？}
+   {兩種寫法。一種是先查出候選的，再用條件寫進 \code{UPDATE} 去搶，\code{RowsAffected} 是 1 才算拿到。另一種是 \code*{SELECT ... FOR UPDATE SKIP LOCKED}：已經被別人鎖住的 row 直接跳過，不用等，每個 worker 拿到的是不同的 row。}
+
+\qa{為什麼要把 transaction 包成一個接受 function 的 method？}
+   {三個理由。commit 和 rollback 只寫在一個地方，不會漏掉。biz 可以決定範圍，但碰不到 \code{*sql.Tx}。遇到 deadlock 要重試時，把同一個 function 再執行一次就好。}

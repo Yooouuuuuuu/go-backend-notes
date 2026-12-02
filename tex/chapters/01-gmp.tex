@@ -1,0 +1,421 @@
+\chapter{GMP 排程模型}
+\label{ch:gmp}
+
+\begin{gist}
+Go 在 runtime 裡自己做了一個 scheduler，把大量的 goroutine 排到少數幾個 OS thread 上執行。它用三個角色來做這件事：G 是 goroutine，M 是 OS thread，P 是「可以執行 Go 程式碼的名額」，數量預設等於 logical CPU 的數量。M 要先拿到一個 P，才能執行 G。
+
+每個 P 有自己的 local queue，所以大部分時候拿 G 不用搶 lock。自己的 queue 空了，先去 global queue 拿，再沒有就從別的 P 偷一半。一個 G 連續跑太久會被搶佔，所以沒有哪個 G 可以一直占著 P。
+\end{gist}
+
+% ============================================================
+\blk{原理}
+
+\section{為什麼要自己做 scheduler}
+
+要同時處理很多件事，最直接的做法是一件事開一個 OS thread。問題是 thread 很貴。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.3cm}LL@{}}
+\toprule
+ & \hd{OS thread} & \hd{goroutine} \\
+\midrule
+\endhead
+stack & 固定大小，Linux 預設保留 8 MB 的位址空間 & 一開始約 2 KB，不夠時自動長大 \\*
+建立與結束 & 要進 kernel & 在 user space 配置一個結構，結束後回收再利用 \\
+切換 & 要進 kernel，保存和還原整組 register & 在 user space 完成，只保存 PC、SP 等少數 register \\
+由誰排程 & kernel，不知道程式在等什麼 & Go runtime，知道 G 是在等 channel、lock 還是網路 \\*
+可行的數量 & 幾千個就吃力 & 幾十萬到上百萬個 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+所以 Go 的做法是：thread 只開少數幾個，goroutine 可以開很多，由 runtime 決定哪個 goroutine 在哪個 thread 上跑。這種「很多個 goroutine 對少數幾個 thread」的做法叫 M:N scheduling。
+
+好處是可以用同步的寫法寫出並發的程式。一個 request 開一個 goroutine，裡面照順序往下寫；遇到等待時，runtime 會把 thread 讓給別的 goroutine。
+
+scheduler 解決的是效率。多個 goroutine 同時讀寫同一份資料會不會出錯，是另一件事，仍然要靠 lock、atomic 或 channel。
+
+\section{G、M、P 三個角色}
+
+\begin{figbox}
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  >={Stealth[length=2.2mm,width=1.7mm]},
+  pbox/.style={draw=accent,line width=0.6pt,rounded corners=2.5pt,fill=accentlight,minimum width=4.3cm,minimum height=2.5cm},
+  mbox/.style={draw=muted,line width=0.6pt,rounded corners=2.5pt,fill=white,minimum width=4.3cm,minimum height=0.85cm,align=center},
+  obox/.style={draw=muted,line width=0.6pt,rounded corners=2.5pt,fill=white,minimum width=6.6cm,minimum height=0.85cm,align=center,densely dashed},
+  g/.style={draw=accent,line width=0.5pt,fill=white,minimum size=0.46cm,inner sep=0pt,font=\sffamily\scriptsize},
+  e/.style={draw=rulegray,line width=0.5pt,densely dashed,fill=white,minimum size=0.46cm,inner sep=0pt},
+  lab/.style={font=\sffamily\scriptsize,text=muted,inner sep=1pt,align=left},
+]
+% global queue
+\node[draw=accent,line width=0.6pt,rounded corners=2.5pt,fill=white,minimum width=7.4cm,minimum height=0.95cm] (GQ) at (6.95,4.25) {};
+\node[anchor=west,font=\sffamily\bfseries\footnotesize,text=accent] at ($(GQ.west)+(0.15,0)$) {global queue};
+\foreach \k in {0,...,5} { \node[g] at ($(GQ.west)+(2.75+0.5*\k,0)$) {G}; }
+\node[lab,anchor=west] at ($(GQ.west)+(5.55,0)$) {……};
+\node[lab,anchor=south] at ($(GQ.north)+(0,0.08)$) {所有的 P 共用，存取要 lock};
+
+% P0 P1 P2
+\foreach \i/\x in {0/2.15,1/6.95,2/11.75} {
+  \node[pbox] (P\i) at (\x,1.25) {};
+  \node[anchor=north west,font=\sffamily\bfseries\small,text=accent] at ($(P\i.north west)+(0.12,-0.06)$) {P\i};
+  \node[lab,anchor=west] at ($(P\i.west)+(0.15,0.15)$) {runnext};
+  \node[lab,anchor=west] at ($(P\i.west)+(0.15,-0.65)$) {local queue};
+}
+% P0 的內容
+\node[g] at (2.05,1.40) {G};
+\foreach \k in {0,1,2} { \node[g] at (2.05+0.5*\k,0.60) {G}; }
+\node[e] at (3.55,0.60) {};
+% P1 的內容
+\node[g] at (6.85,1.40) {G};
+\foreach \k in {0,1,2,3} { \node[g] (P1q\k) at (6.85+0.5*\k,0.60) {G}; }
+% P2 的內容：全空
+\node[e] at (11.65,1.40) {};
+\foreach \k in {0,1,2,3} { \node[e] (P2q\k) at (11.65+0.5*\k,0.60) {}; }
+
+% M0 M1 M2
+\node[mbox] (M0) at (2.15,-1.45) {\textbf{M0}\quad 正在執行一個 G};
+\node[mbox] (M1) at (6.95,-1.45) {\textbf{M1}\quad 正在執行一個 G};
+\node[mbox] (M2) at (11.75,-1.45) {\textbf{M2}\quad 手上沒有 G，正在找};
+\foreach \i in {0,1,2} { \draw[muted,line width=0.9pt] (P\i.south) -- (M\i.north); }
+
+% 沒有 P 的 thread
+\node[obox] (M3) at (3.3,-2.85) {\textbf{M3}\quad 卡在 blocking syscall，P 已經交出去};
+\node[obox] (SM) at (10.6,-2.85) {\textbf{sysmon}\quad 監控用的 thread，不需要 P};
+
+% 箭頭：從 global queue 批次拿
+\draw[->,accent,line width=0.8pt] ($(GQ.south)+(2.6,0)$) -- ($(P2.north)+(-0.6,0)$);
+\node[lab,anchor=west] at (10.75,3.25) {local queue 空了：先從這裡\\批次拿，一次最多 128 個};
+% 箭頭：work stealing
+\draw[->,accent,line width=0.8pt,densely dashed] (P1q2.south) .. controls (8.6,-0.55) and (10.9,-0.55) .. (P2q0.south);
+\node[lab,anchor=north,fill=white,inner sep=2pt] at (9.75,-0.42) {還是沒有：從別的 P 偷一半};
+\end{tikzpicture}
+\end{figbox}
+\figcaption[G、M、P 的關係]{M 要拿著一個 P 才能執行 G。M2 的 P 沒有工作了，正在找下一個 G。}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{0.8cm}P{4.0cm}LP{3.8cm}@{}}
+\toprule
+ & \hd{是什麼} & \hd{身上帶著什麼} & \hd{數量} \\
+\midrule
+\endhead
+G & goroutine，一個要執行的任務 & 自己的 stack、暫停時的執行位置（PC、SP）、狀態 & 只受記憶體限制 \\*
+M & 一個 OS thread & 排程專用的 \code{g0}、目前在跑的 G、目前拿著的 P & 視需要建立，預設上限 10000 \\*
+P & 執行 Go 程式碼的名額，加上執行時需要的資源 & \code{runnext}、local queue（容量 256）、\code{mcache}（配置小物件用的記憶體 cache）、timer & 等於 \code{GOMAXPROCS}，啟動後通常不變 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+三個要記住的性質：
+
+\begin{itemize}
+  \item \textbf{同時能跑多少 Go 程式碼，由 P 決定，不是 M。}同一瞬間最多只有 \code{GOMAXPROCS} 個 M 在執行 Go 程式碼。其他的 M 不是閒置，就是卡在 syscall 裡。
+  \item \textbf{M 可以比 P 多。}有 M 卡在 blocking syscall 時，runtime 會找另一個 M（沒有就新建）來接手它的 P，所以 thread 的數量會超過 \code{GOMAXPROCS}。細節在\chref{ch:blocking}{2}。
+  \item \textbf{G 的進度存在 G 自己身上。}G 沒在跑的時候，執行位置存在 G 的結構裡，所以下次可以被任何一個 M 接著跑。G 會在不同的 P 和 M 之間移動，程式不能假設它固定在某個 thread 上。
+\end{itemize}
+
+另外有三個特殊的成員：
+
+\begin{itemize}
+  \item \code{g0}：每個 M 都有一個。它不跑使用者的程式碼，專門用來跑 scheduler 本身。G 之間不會直接切換，過程是「G、\code{g0}、下一個 G」。
+  \item sysmon：一個不需要 P 的監控 thread，負責搶佔跑太久的 G，以及把卡在 syscall 的 P 收回來。因為不需要 P，就算所有的 P 都被占滿，它還是能工作。
+  \item \code{sched}：全域的 scheduler 狀態，裡面有 global queue、閒置的 M、閒置的 P。
+\end{itemize}
+
+\section{為什麼要有 P}
+
+Go 1.0 只有 G 和 M，所有的 G 都放在一個 global queue 裡。這個設計有四個問題：
+
+\begin{enumerate}
+  \item 所有的 M 搶同一把 lock。每個 M 拿 G、放 G 都要 lock，CPU 越多搶得越兇。
+  \item G 在 M 之間傳來傳去。一個 M 建立的 G 常被別的 M 拿去跑，CPU cache 的效果差。
+  \item 記憶體 cache 綁在 M 上。每個 M 都有 \code{mcache}，但卡在 syscall 的 M 根本用不到。
+  \item syscall 讓 thread 頻繁地停下來又被叫醒，額外的成本高。
+\end{enumerate}
+
+Go 1.1 加入 P，把「執行 Go 程式碼需要的資源」從 M 搬到 P 上，也就是 local queue 和 \code{mcache}。效果有三個：
+
+\begin{itemize}
+  \item 每個 P 的 local queue 只有拿著它的那個 M 會放東西進去，拿取和被偷都用不需要 lock 的 CAS 操作。只有碰 global queue 才要 lock。
+  \item M 卡在 syscall 時，把 P 整個交給別的 M 就好，queue 裡的 G 和 \code{mcache} 都不會跟著卡住。
+  \item P 的數量固定，work stealing 只要掃過固定數量的 queue。
+\end{itemize}
+
+\section{新的 G 放在哪裡}
+
+執行 \code{go f()} 的時候：
+
+\begin{enumerate}
+  \item 新的 G 放進目前這個 P 的 \code{runnext}，意思是「下一個就跑它」。原本在 \code{runnext} 的 G 被擠到 local queue 的尾端。
+  \item local queue 滿了（256 個），就把 local queue 的前一半，連同被擠出來的那個 G，一起搬到 global queue。
+  \item 如果有閒置的 P，而且沒有 M 正在找工作，就叫醒一個 M 來幫忙，沒有可以叫醒的就新建。
+\end{enumerate}
+
+\code{runnext} 的用意是 locality：剛建立的 G 多半和建立它的 G 用到同一批資料。而且常見的寫法是「送出資料之後馬上等對方回覆」，讓對方立刻執行可以減少延遲。
+
+等 channel、lock、timer 的 G 被喚醒時，也是放進 \code{runnext}。這一點在 \ref{sec:nopriority} 節會用到。
+
+\section{M 去哪裡找下一個 G}
+
+M 手上的 G 跑完、進入等待或被搶佔之後，就要找下一個。順序是：
+
+\begin{enumerate}
+  \item \textbf{公平性檢查。}每排程 61 次，先去 global queue 拿一個 G 直接執行，避免 global queue 裡的 G 一直輪不到。
+  \item \textbf{自己的 P。}先看 \code{runnext}，再看 local queue。這是最快的路，不用 lock。
+  \item \textbf{global queue。}local queue 空了，就 lock 住 global queue 拿一批回來。一批的數量是「global queue 的長度除以 P 的數量，再加 1」，上限 128。第 1 個直接執行，其餘的放進 local queue。
+  \item \textbf{netpoller。}問一次有沒有網路 I/O 已經就緒的 G。只是問，不會停下來等。
+  \item \textbf{work stealing。}隨機挑另一個 P，偷走它 local queue 的一半。最多試 4 輪，最後一輪連對方的 \code{runnext} 也可以偷。
+  \item \textbf{都沒有。}M 交出 P，把 P 放回閒置清單，自己去睡，等有新工作時被叫醒。
+\end{enumerate}
+
+兩個細節：
+
+\begin{itemize}
+  \item \textbf{為什麼偷一半。}只偷一個太少，馬上又要再偷；全部偷光，換對方沒事做。偷一半可以讓兩邊的工作量很快接近。
+  \item \textbf{spinning。}找不到工作的 M 不會立刻去睡，會先空轉找一陣子。這樣新的 G 出現時，不必付叫醒 thread 的成本。為了不浪費 CPU，同時在空轉的 M 最多是 \code{GOMAXPROCS} 的一半。
+\end{itemize}
+
+\section{G 的狀態}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.4cm}P{5.2cm}L@{}}
+\toprule
+\hd{狀態} & \hd{意思} & \hd{這時候在哪裡} \\
+\midrule
+\endhead
+\code{_Grunnable} & 可以跑，正在排隊 & 某個 P 的 local queue，或 global queue \\*
+\code{_Grunning} & 正在某個 M 上執行 & 和一個 M、一個 P 綁在一起 \\
+\code{_Gwaiting} & 在等 channel、lock、timer 或網路 & 掛在它等的那個東西上，不在任何 queue 裡 \\
+\code{_Gsyscall} & 正在 syscall 裡 & 和 M 綁在一起，P 可能已經被拿走 \\*
+\code{_Gdead} & 執行完了 & 回到 free list，等著被重複使用 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\code{_Gwaiting} 是 goroutine leak 的來源。一個永遠等不到東西的 G 不在任何 queue 裡，不會被排到，也不會被回收。
+
+\section{Preemption：不讓一個 G 一直占著 P}
+\label{sec:preempt}
+
+preemption（搶佔）處理的是「一個 G 不肯讓出 P」的情況。
+
+\textbf{Go 1.13 以前是 cooperative 的做法。}compiler 在每個 function 的開頭插入一段檢查。runtime 想搶佔某個 G 時，先做一個記號，G 下次呼叫 function 時檢查到記號，就自己進 scheduler。缺點是一定要有 function call 才有機會：一個裡面沒有 function call 的 \code{for {}} 永遠不會讓出。更嚴重的是 GC 需要所有的 G 都停下來，只要有一個停不下來，整個程式就卡住。
+
+\textbf{Go 1.14 起改成用 signal 的 asynchronous preemption。}
+
+\begin{enumerate}
+  \item sysmon 發現某個 G 已經連續跑超過 10 ms。
+  \item runtime 對正在跑它的那個 thread 送出 \code{SIGURG}。
+  \item thread 的 signal handler 檢查目前的執行位置是不是安全的地方。是的話，就改動現場，讓 G 看起來像是自己呼叫了一個讓出的 function。
+  \item G 保存好現場之後進 scheduler，被放到 \textbf{global queue}，P 改跑下一個 G。
+\end{enumerate}
+
+10 ms 不是精準的計時。sysmon 不會替每個 G 計時，它每次巡邏時記下每個 P 排程過幾次；下一次巡邏發現次數沒變，而且距離上次記錄已經滿 10 ms，才送出搶佔。所以實際的 time slice 大約是 10 到 20 ms。
+
+仍然搶佔不了的情況有兩種：
+
+\begin{itemize}
+  \item G 正在執行 runtime 內部的程式碼，或拿著 runtime 的 lock。這時 signal handler 會放棄，等下一次。
+  \item G 在 syscall 或 cgo 裡。這時不需要搶佔 G，而是直接把 P 拿走，見\chref{ch:blocking}{2}。
+\end{itemize}
+
+\section{沒有 priority}
+\label{sec:nopriority}
+
+Go 沒有可以設定的 priority。但 scheduler 的結構本身有先後：\code{runnext} 先於 local queue，local queue 先於 global queue。再加上前面的兩條規則：
+
+\begin{itemize}
+  \item 被喚醒的 G 進 \code{runnext}。
+  \item 被搶佔的 G 進 global queue。
+\end{itemize}
+
+結果是：剛等完 channel 或 timer 的 G，實際上會排在一直做純運算的 G 前面。這對後端的 service 有利，因為處理 request 的 G 多半是「跑一下就去等 I/O」。
+
+但這不是 priority。被喚醒的 G 還是要有一個空的 P 才能跑。如果所有的 P 都被純運算的 G 占著，它只能等 sysmon 搶佔其中一個，也就是多等一個 time slice。
+
+一個 G 從「可以跑」到「真的開始跑」的這段時間叫 scheduling latency。正常的後端 service 裡，每個 G 只用零點幾毫秒的 CPU 就又去等 I/O，所以這段時間很短。CPU 被吃滿時它才會浮現，表現出來就是所有 request 的回應時間一起變長。
+
+沒有 priority 可以調，所以對策都是間接的：限制同時做重運算的 G 的數量，留下空的 P；依 CPU 的負載做 rate limit；把重運算移到獨立的 worker 或另一個 service。
+
+\section{GOMAXPROCS}
+
+\code{GOMAXPROCS} 決定 P 的數量，預設等於 logical CPU 的數量。logical CPU 是 OS 看到的 CPU 數，已經把 Hyper-Threading 算進去了：一個有 Hyper-Threading 的 core 算 2 個，沒有的算 1 個。
+
+一般不需要調整它。把 P 設得比 logical CPU 多，沒有任何一種工作會變快：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.2cm}L@{}}
+\toprule
+\hd{工作的類型} & \hd{把 P 設多的結果} \\
+\midrule
+\endhead
+純運算 & 沒有變快。同時能執行的還是那麼多，多出來的 thread 由 OS 輪流排上 CPU，而 OS 切換 thread 比 Go 切換 goroutine 貴 \\*
+等網路、等 DB & 沒有幫助。等待中的 G 本來就不占 P \\*
+等 blocking syscall & 沒有幫助。P 會自動交給別的 M \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+要注意的是 container。機器有 64 個 logical CPU，但 container 只被允許用 2 個時，P 應該是 2，不是 64。否則 runtime 會開出遠多於實際可用 CPU 的 P，然後被 cgroup 限流，tail latency 變差。
+
+\begin{itemize}
+  \item Go 1.25 起，Linux 上的 runtime 會把 cgroup 的 CPU limit 算進去，limit 改變時也會跟著更新。手動設定過 \code{GOMAXPROCS} 的話，這個行為會停用。
+  \item Go 1.24 以前沒有這個機制，要自己設定 \code{GOMAXPROCS} 環境變數，或引入 \code{go.uber.org/automaxprocs}。
+\end{itemize}
+
+\section{可以控制的與不能控制的}
+
+排程完全由 runtime 負責。程式只表達「要做什麼」，「怎麼排」不能指定。
+
+能調整的參數只有三個，建議用環境變數在部署的設定裡指定：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.0cm}L@{}}
+\toprule
+\hd{參數} & \hd{控制什麼} \\
+\midrule
+\endhead
+\code{GOMAXPROCS} & P 的數量 \\*
+\code{GOGC} & GC 觸發的頻率 \\*
+\code{GOMEMLIMIT} & 記憶體的軟上限 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+scheduler 內部的數字（256、128、61、10 ms）都寫死在 runtime 的原始碼裡，不能調。\code{GODEBUG} 底下的選項，例如 \code{schedtrace} 和 \code{asyncpreemptoff}，是觀察和除錯用的，不是用來調整正式環境的效能。
+
+能影響排程的方式都是間接的，也就是控制「有多少 G 在做什麼」：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{5.0cm}L@{}}
+\toprule
+\hd{想達成的效果} & \hd{做法} \\
+\midrule
+\endhead
+避免 thread 的數量暴增 & 用 worker pool 或 semaphore，限制同時做 blocking syscall 的 G \\*
+避免純運算拖慢其他 request & 限制同時做重運算的 G，留下空的 P \\*
+控制 G 什麼時候結束 & 用 context 傳遞取消的訊號，確保每個 G 都有退出的路 \\*
+讓資料跟著 request 走 & 放進 context，不要假設 G 固定在某個 thread 上 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{觀察的工具}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{7.4cm}L@{}}
+\toprule
+\hd{情境} & \hd{用什麼} \\
+\midrule
+\endhead
+service 變慢，想知道 CPU 花在哪些 function & pprof 的 CPU profile \\*
+goroutine 的數量一直增加 & pprof 的 goroutine profile \\
+CPU 使用率不高，回應卻很慢 & \code{go tool trace}，看 G 在等什麼 \\
+懷疑是 scheduling latency 或 GC 造成的暫停 & \code{go tool trace} \\*
+想看 queue 的長度、有幾個 P 閒著 & \code{GODEBUG=schedtrace=1000} \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+上線之後固定要看兩個數字：goroutine 的數量，一直增加就是 leak；thread 的數量，突然變多代表有東西在做 blocking 的操作。
+
+% ============================================================
+\blk{實測}
+
+環境是 20 個 logical CPU、Go 1.27.3。程式都只用標準函式庫，放在專案的 \code{gmp/} 底下。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.3cm}P{5.6cm}L@{}}
+\toprule
+\hd{程式} & \hd{做了什麼} & \hd{結果} \\
+\midrule
+\endhead
+\code{gmp/01-count} & 開 10 萬個 goroutine，看 thread 的數量 & P 是 1 時 3 個 thread，P 是 4 時 7 個，P 是 20 時 22 個，P 是 200 時 69 個 \\*
+\code{gmp/04-runnext} & 只用 1 個 P，連續開 10 個 G，每個印出自己的編號 & 跑 8 次。6 次印出 \code{9 0 1 2 3 4 5 6 7 8}，2 次印出 \code{5 0 1 2 3 4 9 6 7 8} \\
+\code{gmp/02-schedtrace} & 4 個 P，放進大量純運算的 G，每 20 ms 印一次各個 queue 的長度 & 看到批次拿取、61 的規則、time slice 約 16 ms。沒有看到 work stealing \\
+\code{gmp/07-nopriority} & 2 個 P。一個 G 反覆睡 1 ms，量每次實際多等多久。背景另外放 N 個純運算的 G & N 比 P 少：平均多等約 40 µs。N 大於等於 P：平均多等約 19.3 ms，N 是 2、8、10、20 都一樣 \\*
+\code{gmp/06-trace} & 16 個 G 各算一次 \code{fib(32)}，用 \code{go tool trace} 看 & 每個 G 約 5 ms 就算完，16 個合計 85.8 ms，看不到搶佔 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{thread 的數量跟著 P 走，不是跟著 G 走。}10 萬個 G 只需要 22 個 thread。把 P 設成 200，thread 也只有 69 個，因為 M 是有需要才建立的。
+
+\textbf{runnext 造成的順序。}每次 \code{go} 都把新的 G 放進 \code{runnext}，並把前一個擠到 local queue 的尾端。迴圈結束時 \code{runnext} 是 9 號，local queue 是 0 到 8 號，所以先印 9，再印 0 到 8。另外那 2 次，是 \code{main} 建立完 5 號之後失去了 P：這時 \code{runnext} 是 5 號，queue 裡是 0 到 4 號，所以先印出 \code{5 0 1 2 3 4}；\code{main} 回來繼續建立 6 到 9 號，再印出 \code{9 6 7 8}。\code{main} 為什麼會在中途失去 P 沒有確認，可能是被搶佔。
+
+\textbf{schedtrace 的三個觀察。}
+
+\begin{enumerate}
+  \item local queue 空了，會從 global queue 批次拿。有一行輸出裡，第四個 P 的 local queue 從 0 變成 127，同一時間 global queue 從 1579 變成 1452，其他三個 P 各只少 1。所以這 127 個來自 global queue，不是偷來的。
+  \item 61 的規則。兩個 P 排程的次數從 61 變成 62 的那一行，它們各換了一個 G 上來跑，local queue 的長度卻沒有減少，100 還是 100，78 還是 78。那個 G 來自 global queue。
+  \item time slice。穩定之後，每 20 ms 每個 P 的 local queue 少 1 到 2 個，global queue 多 2 到 4 個，這些是被搶佔的 G。換算起來每個 G 一次跑大約 16 ms。
+\end{enumerate}
+
+這個實驗沒有看到 work stealing。只要 global queue 還有 G，空下來的 P 會先去那裡拿，輪不到偷。
+
+\textbf{P 全滿時多等一個 time slice。}多等的 19 ms，就是純運算的 G 從開始跑到被搶佔的約 20 ms，減掉本來就要睡的 1 ms。N 是多少都一樣，因為被喚醒的 G 和排隊中的純運算 G 不在同一條隊伍：前者在 \code{runnext}，後者在 global queue。最久的幾次多等了約 39 ms，等於兩個 time slice，原因沒有確認。
+
+\textbf{要看到搶佔，工作要夠重。}\code{fib(32)} 只要 5 ms，不到 10 ms 的門檻，而且 P 比 G 多，所以每個 G 都一口氣跑完。要把每個 G 的工作加重到超過 10 ms，並且讓 P 比 G 少，才看得到搶佔和排隊。
+
+專案裡還有兩個程式，沒有列在表裡：
+
+\begin{itemize}
+  \item \code{gmp/03-preempt}：只用一個 P，加上一個空的無窮迴圈，比較開啟和關閉 asynchronous preemption 的差別。
+  \item \code{gmp/00-runtime}：把 \code{runtime} package 公開的 function 各跑一次。
+\end{itemize}
+
+\code{gmp/05-blocking} 的結果在\chref{ch:blocking}{2}。
+
+% ============================================================
+\blk{常見誤解}
+
+\myth{schedtrace 裡某個 P 的 local queue 突然變成 127，是從別的 P 偷了一半。}
+     {那是從 global queue 批次拿了 128 個，第 1 個直接執行，剩下 127 個。分辨的方法是看誰的數字變少：global queue 少了是批次拿取，別的 P 突然少掉一半才是偷。}
+
+\myth{time slice 是精準的 10 ms。}
+     {10 ms 是 sysmon 巡邏時的判斷門檻，不是計時器。實測是 16 到 20 ms。}
+
+\myth{20 個 core 的機器有 40 個 thread 可以用，P 應該是 40。}
+     {\code{GOMAXPROCS} 預設看的是 logical CPU，已經包含 Hyper-Threading。顯示 20，就是 OS 看到 20 個可以同時執行的位置。}
+
+\myth{把 P 設多一點，就能同時跑更多。}
+     {同時能執行的數量受 CPU 限制。P 比 logical CPU 多，只是讓更多 thread 去搶同樣的 CPU。}
+
+\myth{M 的數量等於 P 的數量。}
+     {M 是有需要才建立的，和 P 沒有固定的關係。實測 P 是 1 時有 3 個 M，P 是 200 時只有 69 個。}
+
+\myth{剛被喚醒的 G 有比較高的 priority。}
+     {沒有 priority。它只是被放進 \code{runnext}，排在 local queue 和 global queue 前面。所有的 P 都在忙的時候，它一樣要等。}
+
+\myth{只有一個 P 的時候，G 的執行順序是固定的。}
+     {\code{runnext} 造成的順序是實作的細節，語言沒有保證。實測 8 次裡有 2 次順序不同。}
+
+\myth{G 會固定在同一個 thread 上跑。}
+     {G 每次被排到，都可能是不同的 M。進度存在 G 自己身上，所以換了 thread 也能接著跑。}
+
+\myth{有了 scheduler，就不用擔心多個 goroutine 同時改同一份資料。}
+     {scheduler 只決定誰在什麼時候跑。不管有幾個 P，共用的資料都要用 lock、atomic 或 channel 保護。}
+
+% ============================================================
+\blk{延伸問答}
+
+\qa{為什麼不把 local queue 直接放在 M 上？}
+   {M 會卡在 syscall 裡。queue 和 \code{mcache} 如果綁在 M 上，M 一卡住，queue 裡的 G 就跟著卡住，cache 也閒置。抽成 P 之後，M 卡住時把 P 整個交給別的 M 就好。}
+
+\qa{goroutine 和 thread 的切換成本差在哪裡？}
+   {goroutine 的切換在 user space 完成，只保存少數幾個 register，不進 kernel。thread 的切換要進 kernel，保存完整的執行環境，成本高一個數量級以上。}
+
+\qa{寫一個 \code{for {}} 會讓程式卡死嗎？}
+   {Go 1.14 以前，在只有一個 P，或是遇到 GC 要所有 G 停下來的時候，會卡死。Go 1.14 之後有 asynchronous preemption，不會卡死，但它還是白白占掉一個 CPU。}
+
+\qa{goroutine 可以無限開嗎？}
+   {scheduler 撐得住，撐不住的是別的東西：記憶體、GC 掃描 stack 的成本，以及後面的資源，例如 DB 的連線數。實際上會用 worker pool、\code{errgroup.SetLimit} 或 semaphore 控制同時進行的數量，並且用 context 確保每個 G 都有退出的路。如果 G 做的是 blocking syscall，還有 thread 數量的問題，見\chref{ch:blocking}{2}。}
+
+\qa{怎麼判斷一個長期存在的 goroutine 是不是 leak？}
+   {長期存在本身不是問題，只要它是刻意設計的、數量固定、而且有退出的路。每個 G 啟動時都應該能回答兩個問題：它什麼時候會結束？它等的東西一直不來的話，誰來叫它停？答不出來的就是潛在的 leak。}
+
+\qa{CPU 被吃滿的時候，為什麼所有 request 都一起變慢？}
+   {因為每個 P 都被占著，剛等完 I/O 的 G 要多等一個 time slice 才輪得到。實測 P 全滿時，一個原本只要等 1 ms 的 G 平均等了約 20 ms。}
+
+\qa{排程、資料安全、G 的生命週期，各自是誰的責任？}
+   {哪個 G 在什麼時候跑，是 runtime 的事。多個 G 存取同一份資料會不會出錯，要靠 \code{sync} package 與 channel。G 什麼時候該停下來，要靠 context。後兩件是寫程式的人要處理的。}

@@ -1,0 +1,391 @@
+\chapter{Redis 的 cache}
+\label{ch:redis-cache}
+
+\begin{gist}
+Redis 是把資料放在記憶體裡的 key-value DB，讀寫通常在 1 ms 以內。最常見的用途是放在 MySQL 的前面當 cache。
+
+標準的寫法叫 cache-aside。讀的時候先查 Redis，沒有才查 MySQL，查到之後寫回 Redis 並設定 TTL。寫的時候先更新 MySQL，再把 Redis 裡的 key 刪掉。
+
+cache 帶來三個要處理的問題，共通點是：cache 失效的那一刻，原本被它擋住的流量會直接壓到 DB 上。cache 是用來加速的，不是資料的來源；Redis 出問題的時候，request 應該改查 DB，而不是失敗。
+\end{gist}
+
+% ============================================================
+\blk{原理}
+
+\section{go-redis 的用法}
+
+\begin{codego}
+rdb := redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379", PoolSize: 50})
+
+err := rdb.Set(ctx, "user:1", "alice", 30*time.Second).Err() // 寫入，30 秒後自動消失
+v, err := rdb.Get(ctx, "user:1").Result()                    // 讀取
+err = rdb.Del(ctx, "user:1").Err()                           // 刪除
+\end{codego}
+
+\begin{itemize}
+  \item \code{rdb} 和 \code{*sql.DB} 一樣是 connection pool，整個程式建立一個、大家共用。
+  \item 每個 method 的第一個參數都是 ctx，沒有不帶 ctx 的版本，所以不會漏傳。
+  \item Redis 存的是字串。struct 要先轉成 JSON 再存，讀出來之後再轉回來。
+\end{itemize}
+
+key 不存在的時候，\code{Get} 回傳的 error 是 \code{redis.Nil}。它不是真的出錯，要和連線失敗分開處理：
+
+\begin{codego}
+v, err := rdb.Get(ctx, key).Result()
+switch {
+case err == nil:                // 有這個 key
+case errors.Is(err, redis.Nil): // 沒有這個 key：正常的情況
+default:                        // Redis 本身出問題
+}
+\end{codego}
+
+\section{cache-aside}
+
+\begin{figbox}
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  >={Stealth[length=2.2mm,width=1.7mm]},
+  bx/.style={draw=accent,line width=0.6pt,rounded corners=2.5pt,fill=white,minimum width=2.5cm,minimum height=1.0cm,align=center,inner sep=2pt},
+  hl/.style={bx,fill=accentlight},
+  lab/.style={font=\sffamily\scriptsize,text=muted,inner sep=2pt,align=center},
+  num/.style={font=\sffamily\scriptsize\bfseries,text=accent,inner sep=2pt},
+]
+% 讀
+\node[lab,anchor=west] at (-1.4,1.05) {\textbf{讀}};
+\node[bx] (R)  at (0,0)    {repo};
+\node[hl] (RC) at (5.6,0)  {Redis};
+\node[bx] (RD) at (11.2,0) {MySQL};
+\draw[->,accent,line width=0.9pt] ($(R.east)+(0,0.2)$) -- ($(RC.west)+(0,0.2)$);
+\node[num,anchor=south] at (2.8,0.2) {1\ \ 先查 cache};
+\draw[->,accent,line width=0.9pt] ($(R.east)+(0,-0.2)$) -- ($(RC.west)+(0,-0.2)$);
+\node[num,anchor=north] at (2.8,-0.2) {3\ \ 寫回，加上 TTL};
+\draw[->,accent,line width=0.9pt] (R.south) -- ++(0,-0.8) -| (RD.south);
+\node[num,anchor=north] at (5.6,-1.3) {2\ \ 沒有命中：查 DB};
+% 寫
+\node[lab,anchor=west] at (-1.4,-2.75) {\textbf{寫}};
+\node[bx] (W)  at (0,-3.8)    {repo};
+\node[bx] (WD) at (5.6,-3.8)  {MySQL};
+\node[hl] (WC) at (11.2,-3.8) {Redis};
+\draw[->,accent,line width=0.9pt] (W.east) -- (WD.west);
+\node[num,anchor=south] at (2.8,-3.8) {1\ \ 更新 DB};
+\draw[->,accent,line width=0.9pt] (W.south) -- ++(0,-0.8) -| (WC.south);
+\node[num,anchor=north] at (5.6,-5.1) {2\ \ 刪掉 key};
+\end{tikzpicture}
+\end{figbox}
+\figcaption[cache-aside 的讀與寫]{讀：先 cache、再 DB、再寫回。寫：先 DB、再刪 cache。}
+
+在分層裡，這整段寫在 data 層的 repo 裡。biz 呼叫 \code{FindByID} 的時候，不知道也不需要知道背後有沒有 cache（\chref{ch:interface}{4}）。
+
+\begin{codego}
+func (r *userRepo) FindByID(ctx context.Context, id int64) (*biz.User, error) {
+    key := "user:" + strconv.FormatInt(id, 10)
+    v, err := r.data.rdb.Get(ctx, key).Result()
+    if err == nil { // 有 cache
+        return decodeUser(v) // "null" 表示之前查過、沒有這筆
+    }
+    if !errors.Is(err, redis.Nil) {
+        r.log.Warnf("redis get %s: %v", key, err) // Redis 出問題：記下來，往下查 DB
+    }
+    u, err := r.findInDB(ctx, id)
+    if isNotFound(err) {
+        r.data.rdb.Set(ctx, key, "null", 5*time.Second) // 查不到也 cache，TTL 短
+        return nil, err
+    }
+    if err != nil {
+        return nil, err
+    }
+    r.data.rdb.Set(ctx, key, encodeUser(u), 30*time.Second) // 寫回失敗不影響結果
+    return u, nil
+}
+\end{codego}
+
+\section{為什麼是刪除，為什麼先改 DB}
+
+\textbf{刪除 key，而不是把新的值寫進 cache。}兩個同時進行的更新，寫進 DB 的順序和寫進 cache 的順序可能相反：A 先改了 DB、B 後改了 DB，但 B 先寫了 cache、A 後寫了 cache。結果 DB 是 B 的值，cache 是 A 的值，而且會一直留著。刪除沒有順序的問題。另外，不常被讀的資料也不用每次更新都重新算一次。
+
+\textbf{先改 DB，再刪 cache。}反過來的話，刪完 cache、DB 還沒有更新的那一小段時間裡，別的 request 讀不到 cache，去 DB 讀到舊的值，又把舊的值寫回了 cache。它會一直留到 TTL 過期。
+
+先改 DB 再刪 cache 也不是完全一致，還有兩個洞：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{5.2cm}L@{}}
+\toprule
+\hd{情況} & \hd{處理} \\
+\midrule
+\endhead
+DB 改好了，刪 cache 的那一步失敗 & 每個 key 都要有 TTL。就算刪除失敗，舊的資料最多活到 TTL 過期 \\*
+讀的 request 在更新之前查了 DB、在刪除之後才寫回 cache & 機率很低，因為讀要比寫慢才會發生。同樣由 TTL 收尾 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+TTL 是最後的保險，所以它的長度就是「最壞的情況下，資料可以舊多久」。要求更高的系統，會在一小段時間之後再刪一次，或是訂閱 MySQL 的 binlog，由另一個程式負責刪除。
+
+\section{三個問題}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{1.2cm}P{5.4cm}L@{}}
+\toprule
+\hd{名稱} & \hd{發生什麼事} & \hd{處理} \\
+\midrule
+\endhead
+穿透 & 一直查不存在的資料。cache 裡永遠沒有，每一次都打到 DB & 把「查不到」也 cache 起來，TTL 設短；或是用 Bloom filter 先擋掉不可能存在的 key \\*
+擊穿 & 一個很熱門的 key 剛好過期，同時進來的大量 request 一起去查 DB & 同一個 key 同時只讓一個 request 去查（singleflight） \\*
+雪崩 & 大量的 key 在同一個時間過期，或是 Redis 整個掛掉 & TTL 加上隨機值；Redis 做高可用；對 DB 做 rate limit \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+「查不到」的 TTL 要比一般的短。太長的話，這筆資料之後真的被建立了，會有一段時間還是查不到。建立資料的時候，也要把這個 key 刪掉。
+
+\section{singleflight}
+
+\code{golang.org/x/sync/singleflight} 做的事是：同一個 key 同時有好幾個人呼叫的時候，只有第一個人的 function 會執行，其他人停下來等，之後拿到同一個結果。
+
+\begin{codego}
+var sf singleflight.Group
+
+v, err, _ := sf.Do(key, func() (any, error) {
+    return r.loadFromDB(ctx, id) // 同一個 key，同一時間只有一個人執行這一段
+})
+\end{codego}
+
+讓 199 個 goroutine 停下來等幾乎沒有成本。省下來的是 DB 的工作量和連線。
+
+\begin{tbl}[singleflight 的三個限制]
+\begin{xltabular}{\linewidth}{@{}P{4.4cm}L@{}}
+\toprule
+\hd{限制} & \hd{說明} \\
+\midrule
+\endhead
+只在一個 process 裡有效 & 有 10 個 instance，最多就是 10 次查詢。通常已經夠用。一定要只有一次的話，要用 Redis 做 lock（\chref{ch:redis-other}{22}） \\*
+用的是第一個 request 的 ctx & 第一個 request 的 client 斷線或 timeout，其他等待的人會一起拿到 error \\*
+error 也是共用的 & 那一次查詢失敗，所有等待的人都失敗 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+第二點的處理，是在 function 裡用一個不跟著單一 request 取消、但有自己 timeout 的 ctx：
+
+\begin{codego}
+v, err, _ := sf.Do(key, func() (any, error) {
+    ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+    defer cancel()
+    return r.loadFromDB(ctx, id)
+})
+\end{codego}
+
+這是少數不直接沿用 request 的 ctx 的場合。理由是這一次查詢已經不屬於單一個 request 了。
+
+\section{TTL 加上隨機值}
+
+很多 key 在同一個時間寫入、TTL 又一樣的話，它們會在同一個時間一起過期。例如啟動時一次載入的熱門資料。
+
+\begin{codego}
+ttl := 30*time.Minute + time.Duration(rand.Int63n(int64(5*time.Minute)))
+\end{codego}
+
+加上幾分鐘的隨機值，過期的時間就會散開。
+
+\section{Redis 出問題的時候}
+
+cache 壞了，request 不應該跟著失敗：記下 error，改查 DB。但是這等於把全部的流量放到 DB 上，所以要搭配三件事：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.6cm}L@{}}
+\toprule
+\hd{做法} & \hd{說明} \\
+\midrule
+\endhead
+Redis 的 timeout 設得很短 & 連不上或很慢的時候要很快放棄。cache 省下的是幾十毫秒，等它等上一秒就失去意義了。連線、讀、寫的 timeout 和 retry 的次數都要看過 \\*
+連續失敗之後暫時跳過 Redis & 也就是 circuit breaker。Redis 已經掛了，就不要讓每個 request 都去試一次 \\*
+DB 的 connection pool 守得住 & pool 的上限會把超出的流量變成排隊，而不是壓垮 MySQL（\chref{ch:mysql-pool}{18}）。再加上 rate limit，把超過承受能力的 request 直接拒絕 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+這個態度只適用於 cache。Redis 用在 nonce、idempotency 的時候，壞掉要拒絕 request，不能跳過（\chref{ch:redis-other}{22}）。
+
+\section{剛啟動的時候：cold start 與 warm-up}
+
+service 剛啟動的時候什麼都是空的：cache 沒有資料，連線還沒有建立。這時直接接全部的流量，每個 request 都沒有命中 cache、都打到 DB，而且還要先花時間建立連線。輕則最初幾秒很慢，重則 DB 被壓垮，service 起不來。
+
+先分清楚是誰重啟，兩種的處理不一樣：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{2.8cm}LL@{}}
+\toprule
+\hd{誰重啟} & \hd{失去什麼} & \hd{多常發生} \\
+\midrule
+\endhead
+service 的 instance & process 記憶體裡的 cache；DB 和 Redis 的 connection pool & 每次部署、擴充、異常重啟，很頻繁 \\*
+Redis & 整個共用的 cache（如果沒有 persistence，也沒有 replica） & 很少，但是影響所有的 service \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\begin{tbl}[service 的 instance 重啟]
+\begin{xltabular}{\linewidth}{@{}P{3.8cm}L@{}}
+\toprule
+\hd{做法} & \hd{說明} \\
+\midrule
+\endhead
+cache 放在 service 的外面 & 資料 cache 在 Redis，而不是 process 的記憶體，instance 重啟之後 cache 還在。這是最根本的一點 \\*
+啟動時先載入 & 開始接流量之前，先把已經知道會常用的資料載入，例如設定、熱門商品的清單 \\
+先建立連線 & 啟動時先建好一批 DB 和 Redis 的連線，不要等第一批 request 進來才建立 \\
+readiness 的檢查 & 準備好之前，健康檢查回報「還沒準備好」，load balancer 就不會把流量導過來 \\
+逐步增加流量 & 新的 instance 上線之後，先給少量的流量，再慢慢增加 \\
+rolling deploy & 一次只重啟一部分的 instance，其他的繼續服務 \\*
+graceful shutdown & 舊的 instance 先停止接新的 request，把手上的處理完再結束 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\begin{tbl}[Redis 重啟，或是 cache 整個被清空]
+\begin{xltabular}{\linewidth}{@{}P{3.8cm}L@{}}
+\toprule
+\hd{做法} & \hd{說明} \\
+\midrule
+\endhead
+persistence & Redis 把資料寫到磁碟（RDB 的快照，或是 AOF 的 log），重啟之後讀回來 \\*
+replica 與自動切換 & 主要的節點掛掉時，由 replica 接手，上面已經有資料 \\
+保護 DB & cache 是空的那段時間，靠 singleflight、connection pool 的上限、rate limit 擋住 DB \\
+TTL 加上隨機值 & 重新載入時大量的 key 在同一刻寫入，TTL 都一樣的話，下一次會一起過期 \\*
+多層的 cache & process 裡的 cache 加上 Redis。其中一層空了，還有另一層 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+啟動時載入多少是取捨。載入越多，上線之後越快，但啟動越慢；啟動慢會拖長部署和故障恢復的時間。而且只能載入事先知道會常用的資料，其他的還是要靠執行時的保護。
+
+在 Kratos 的專案裡，建立連線寫在 data 層的 \code{NewData}；載入資料要在 server 開始接受連線之前完成；readiness 是一個另外的健康檢查 path，準備好才回 200。
+
+\section{process 裡的 cache 與 Redis}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.0cm}LL@{}}
+\toprule
+ & \hd{process 裡的 cache} & \hd{Redis} \\
+\midrule
+\endhead
+速度 & 最快，不用經過網路 & 每次都要一次網路的來回 \\*
+重啟之後 & 沒有了 & 還在 \\
+好幾個 instance & 各自一份，內容可能不一致 & 共用一份 \\
+更新資料時 & 很難通知每一個 instance 刪除 & 刪一次就好 \\*
+適合 & 很少變動、讀取非常頻繁、短時間不一致可以接受的資料，例如設定 & 一般的業務資料 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+兩種可以疊在一起用：先查 process 裡的，再查 Redis，最後才是 DB。process 裡那一層的 TTL 要很短，因為它沒辦法被主動刪除。
+
+% ============================================================
+\blk{實測}
+
+環境和\chref{ch:mysql-pool}{18}相同，Redis 是 7（Docker）。
+
+\code{store/04-cache} 在查詢使用者的 repo 加上 cache-aside。為了看得出差別，DB 的查詢故意多等 50 ms。TTL 是 30 秒，DB 的 pool 上限是 20。
+
+\begin{tbl}[\code{store/04-cache}]
+\begin{xltabular}{\linewidth}{@{}P{5.2cm}L@{}}
+\toprule
+\hd{做了什麼} & \hd{結果} \\
+\midrule
+\endhead
+第一次查 ID 1 & 資料來自 DB，51.5 ms \\*
+第二次查 & 資料來自 cache，200 µs \\
+看 Redis 裡的內容 & \code{user:1} 的值是 \code{{"id":1,"name":"alice"}}，TTL 是 30 \\
+改名之後，第一次查 & 來自 DB，51.2 ms，是新的名稱 \\
+改名之後，第二次查 & 來自 cache，300 µs \\
+查 ID 999 兩次 & 兩次都是 404。Redis 裡 \code{user:999} 的值是 \code{null}，第二次沒有打到 DB \\
+100 個同時的連線，送 2000 個 request & 332 ms 完成，每秒 6022 個。p50 不到 1 ms，p95 是 2 ms，p99 是 281 ms \\*
+停掉 Redis 之後查詢 & 成功，資料來自 DB，855.5 ms \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{命中的時候快了大約 250 倍。}51.5 ms 對 200 µs。
+
+\textbf{更新之後讀得到新的值。}改名刪掉了 key，下一次讀取從 DB 載入新的值，再下一次就是 cache。
+
+\textbf{「查不到」也被 cache 了。}第二次查 ID 999，沒有再打到 DB。
+
+\textbf{p99 是 281 ms，p95 只有 2 ms。}慢的是最前面的 100 個 request：壓力測試一開始，那個 key 還不在 cache 裡，100 個同時沒有命中，全部去查 DB。100 個查詢、20 條連線、每一批 50 ms，大約是 250 ms。這 100 個剛好是全部的 5\%，所以 p95 還是快的。這就是擊穿。
+
+\textbf{降級成功，但是不等於沒事。}Redis 停掉之後 request 仍然成功，但花了 855.5 ms：命中是 0.2 ms，沒有命中是 51 ms，Redis 掛掉是 855 ms。多出來的大約 800 ms 花在嘗試連上 Redis。而且這時全部的流量都落在 DB 上。
+
+\code{store/05-stampede} 模擬一個熱門的 key 剛好過期：200 個 request 同時到達，重新載入要一個 0.2 秒的 DB 查詢，pool 的上限是 20。程式會數 DB 實際被查了幾次。
+
+\begin{tbl}[\code{store/05-stampede}]
+\begin{xltabular}{\linewidth}{@{}P{3.4cm}LL@{}}
+\toprule
+ & \hd{一般的寫法} & \hd{singleflight} \\
+\midrule
+\endhead
+DB 被查了幾次 & 200 & 1 \\*
+全部完成的時間 & 2.01 秒 & 205 ms \\*
+p50 & 1.006 秒 & 202 ms \\*
+最慢的 & 2.01 秒 & 205 ms \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{一般的寫法剛好是 200 次。}最快的查詢也要 0.2 秒之後才會寫回 Redis，而 200 個 request 在最初的幾毫秒就都確認了沒有 cache、決定自己去查。2.01 秒等於 200 次除以 20 條連線、再乘以 0.2 秒。
+
+\textbf{擊穿的時候，打到 DB 的次數和同時進來的 request 數成正比。}singleflight 讓它固定是 1。
+
+\textbf{singleflight 的 200 個 request 幾乎同時完成。}p50 到最慢的只差 3 ms，因為它們都在等同一次查詢。
+
+% ============================================================
+\blk{常見誤解}
+
+\myth{更新資料的時候，把新的值寫進 cache 比較有效率。}
+     {兩個同時的更新，寫進 cache 的順序可能和寫進 DB 的相反，留下舊的值。刪除沒有順序的問題。}
+
+\myth{先刪 cache 再改 DB 比較安全。}
+     {刪完到改完的那段時間，別的 request 會把舊的值又載入 cache。要先改 DB，再刪 cache。}
+
+\myth{有刪 cache，就不需要 TTL。}
+     {刪除可能失敗。TTL 是最後的保險，決定最壞的情況下資料會舊多久。}
+
+\myth{\code{redis.Nil} 是 error，要當成失敗處理。}
+     {它表示沒有這個 key，是正常的情況。真正的失敗是連線的 error。}
+
+\myth{查不到的資料不用 cache。}
+     {那樣每一次查詢不存在的 ID 都會打到 DB。實測把「查不到」也存起來之後，第二次沒有碰 DB。}
+
+\myth{Redis 掛了，回 500 就好。}
+     {cache 只是加速。Redis 出問題的時候要改查 DB，同時保護好 DB。}
+
+\myth{降級到 DB 就沒事了。}
+     {實測一個 request 從 0.2 ms 變成 855 ms，而且全部的流量都落到 DB。timeout 要短，還要有 circuit breaker 和 rate limit。}
+
+\myth{singleflight 保證整個系統只查一次 DB。}
+     {它只管一個 process。10 個 instance 最多會查 10 次。}
+
+\myth{平均的延遲很低，就表示 cache 沒有問題。}
+     {實測 p95 是 2 ms，p99 是 281 ms。擊穿只影響一小部分的 request，要看 p99 才看得到。}
+
+\myth{啟動時把所有的資料都載入 cache 最好。}
+     {啟動會變慢，拖長部署和恢復的時間。只載入確定常用的，其他的靠執行時的保護。}
+
+% ============================================================
+\blk{延伸問答}
+
+\qa{TTL 要設多長？}
+   {從「這筆資料最多可以舊多久」往回推，因為刪除失敗的時候，舊的資料會活到 TTL 過期。再看資料多久變一次、重新載入的成本多高。常變的資料用幾十秒到幾分鐘；很少變的可以到幾小時。「查不到」的結果用更短的，幾秒到一分鐘。}
+
+\qa{什麼樣的資料不適合 cache？}
+   {三種。必須是最新的：餘額、庫存這類用來做決定的數字，讀到舊的值會出錯。幾乎每次都不一樣的查詢：命中率太低，白占記憶體。寫比讀多的資料：一直在刪除和重新載入。}
+
+\qa{怎麼知道 cache 有沒有用？}
+   {看命中率：命中的次數除以全部的查詢。再看有 cache 和沒有 cache 兩種路徑的延遲，以及 DB 的查詢量在加上 cache 之後降了多少。命中率低的話，先看 TTL 是不是太短、key 是不是切得太細。}
+
+\qa{singleflight 和 Redis 的 lock，什麼時候用哪一個？}
+   {先用 singleflight。它沒有額外的網路來回，也不會有 lock 忘記釋放的問題；每個 instance 各查一次，對 DB 來說通常已經夠少。只有在重新載入的成本非常高、連每個 instance 一次都承受不了的時候，才再加上 Redis 的 lock。}
+
+\qa{更新 DB 和刪除 cache 之間，程式掛掉了怎麼辦？}
+   {DB 已經是新的，cache 還是舊的，會一直到 TTL 過期。能接受的話，這就是 TTL 的作用。不能接受的話，把「要刪除這個 key」當成一筆資料，和業務的更新寫進同一個 transaction，再由背景的 worker 執行，也就是 outbox（\chref{ch:reliability}{11}）；或是訂閱 binlog 來刪除。}
+
+\qa{一個很大的清單要怎麼 cache？}
+   {不要把整個清單當成一個值。它每次讀取都要整包傳輸，其中一筆改了就要整個重新載入。常見的做法是 cache 兩層：清單只存 ID，每一筆的內容各自用自己的 key。也可以只 cache 前面幾頁，因為後面的頁很少有人看。}

@@ -1,0 +1,268 @@
+\chapter{Webhook}
+\label{ch:webhook}
+
+\begin{gist}
+API 是對方來問我們。Webhook 反過來：事情發生的時候，我們主動對對方事先登記的網址送一個 HTTP POST，例如訂單付款成功之後通知商家。沒有它，對方只能每隔幾秒來問一次，大部分都是白問。
+
+角色對調之後，責任也跟著對調。我們變成 client，對方的 server 可能很慢、可能掛掉、可能回錯誤，這些都不在我們的控制之內。所以送的一方要在背景送、每一次都有 timeout、失敗了隔一段時間再試、試到上限就停。收的一方要驗簽、用 event ID 去重、收下之後盡快回 2xx。
+
+這樣設計的結果是 at least once：保證不漏，但可能重複，也不保證順序。
+\end{gist}
+
+% ============================================================
+\blk{原理}
+
+\section{為什麼需要 Webhook}
+
+用得上 Webhook 的情況有兩個條件：結果沒辦法在 request 當下給出來，而且要通知的對象在公司外面。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.2cm}L@{}}
+\toprule
+\hd{方向} & \hd{例子} \\
+\midrule
+\endhead
+我們送給別人 & 付款的結果通知商家、訂單狀態的變化、出款完成、對帳檔產生完成 \\*
+別人送給我們 & 金流或銀行的付款通知、物流的狀態回報、身分驗證服務的結果 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+量大的系統特別需要它。一個 request 在等結果的期間，會一直占著連線和 goroutine。所以尖峰的時候，流程常常被拆成三段：
+
+\begin{enumerate}
+  \item API 做最基本的檢查，把工作記下來，立刻回「已受理」和編號。
+  \item 背景照自己承受得了的速度處理。
+  \item 處理完，用 Webhook 通知結果。
+\end{enumerate}
+
+API 回應的時間因此和後面處理的時間分開了，對方也不用一直來問。一萬筆處理中的訂單，如果每一筆每秒來問一次，就是每秒多出一萬個 request，而且絕大多數的答案都是「還沒」。
+
+\section{一次 delivery 長什麼樣子}
+
+\begin{codeout}
+POST /hooks/orders HTTP/1.1
+Content-Type: application/json
+X-Webhook-Id: evt_3f9a1c
+X-Webhook-Timestamp: 1795440000
+X-Webhook-Signature: 5d41402abc4b2a76b9719d911017c592...
+
+{"id":"evt_3f9a1c","type":"order.paid","created_at":"2026-11-25T13:30:00Z",
+ "data":{"order_id":"1001","amount":500}}
+\end{codeout}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}L@{}}
+\toprule
+\hd{部分} & \hd{作用} \\
+\midrule
+\endhead
+event ID & 這個事件唯一的編號。同一個事件不管重送幾次，ID 都一樣，接收方用它去重 \\*
+event 的類型 & 「資源、點、動作」的形式，例如 \code{order.paid}。接收方依它分流；不認得的類型要能忽略 \\*
+timestamp 和簽名 & 讓接收方確認這真的是我們送的、內容沒有被改過、不是很久以前的舊資料 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+簽名比\chref{ch:sign}{7}簡單，因為網址是對方自己的，不需要把 method 和 path 簽進去。常見的做法是：用雙方共有的 secret，對「timestamp、一個點、原始的 body」接起來的內容算 HMAC-SHA256。
+
+\begin{codego}
+mac := hmac.New(sha256.New, []byte(secret))
+mac.Write([]byte(timestamp + "."))
+mac.Write(body) // 原始的 bytes，不是重新轉出來的 JSON
+signature := hex.EncodeToString(mac.Sum(nil))
+\end{codego}
+
+\section{送出方要做的事}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.0cm}P{6.2cm}L@{}}
+\toprule
+\hd{要求} & \hd{做法} & \hd{沒有做會怎樣} \\
+\midrule
+\endhead
+不拖慢主要的流程 & 業務做完之後，只記下「有一個事件要送」，由背景的程式去送 & 對方的 server 慢，我們的 API 就跟著慢 \\*
+每一次嘗試都有 timeout & 幾秒之內沒有回應就當成失敗 & 對方不回應，我們的 goroutine 和連線就一直被占著 \\
+失敗要 retry & 不是 2xx 或 timeout 就再試。間隔一次比一次長，例如 1 秒、2 秒、4 秒 & 對方剛好在重啟，這個事件就永遠不見了 \\
+retry 要有盡頭 & 超過上限就標成失敗、留下紀錄、必要時發 alert，並且提供手動重送 & 對方的網址已經不用了，我們永遠在重試 \\
+事件不能憑空消失 & 把「要送的事件」和業務的資料，在同一個 DB transaction 裡寫入 & 業務做完了，程式在送出之前掛掉，對方永遠收不到 \\
+同時送的數量有上限 & 固定數量的 worker，或是 semaphore & 事件一多，就開出大量對外的連線 \\*
+不被利用來打內部的網路 & 登記網址時檢查：只允許 HTTPS，禁止內部的位址 & 有人登記一個內部的位址，讓我們的 server 替他去打 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+第五列的做法叫 outbox，是不漏的關鍵，在\chref{ch:reliability}{11}。
+
+\section{接收方要做的事}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.4cm}L@{}}
+\toprule
+\hd{要求} & \hd{做法} \\
+\midrule
+\endhead
+確認來源 & 用原始的 body 驗簽，並檢查 timestamp 沒有太舊。失敗就回 401 \\*
+去重 & 用 event ID，在 Redis 或 DB 記下處理過的事件。重複的直接回 2xx，不再執行 \\
+盡快回應 & 收下並記錄之後立刻回 2xx，花時間的處理放到背景 \\
+不依賴順序 & 事件可能不照順序到。用事件裡的時間或版本判斷新舊，或是收到通知之後，反過來用 API 查最新的狀態 \\*
+不認得的 event 類型 & 回 2xx，然後忽略。否則對方新增類型時，會一直對你重試 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+重複的事件要回 2xx，不是回錯誤。回錯誤的話，對方會當成失敗，繼續重試。
+
+Webhook 的網址是公開在網路上的，任何人都可以對它送 request。沒有驗簽，隨便一個人就能讓接收方以為某筆訂單付款了。
+
+\section{只能做到 at least once}
+
+對方處理完了，但 response 在路上掉了，或是超過我們的 timeout。這時站在送出方的立場，沒辦法分辨「對方沒收到」和「對方收到了，只是 response 沒有回來」。要保證不漏，就只能再送一次。
+
+所以重複的 delivery 是這個設計必然的結果，不是 bug。它要寫進文件，由接收方用 event ID 去重。更完整的討論在\chref{ch:reliability}{11}。
+
+\section{兩個和 ctx 有關的錯誤}
+
+實作 Webhook 最常見的兩個錯誤，都可以用\chref{ch:context}{3}解釋。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}LL@{}}
+\toprule
+\hd{錯誤的寫法} & \hd{後果} & \hd{正確的寫法} \\
+\midrule
+\endhead
+在 handler 裡直接送，送完才回應 & API 回應的時間由對方的 server 決定。對方慢，我們就慢 & 交給背景的 worker，handler 立刻回應 \\*
+背景的 goroutine 用 request 的 ctx & handler 一 return，ctx 就被取消，事件送不出去。而且 API 的回應是正常的，很難發現 & 用不跟著 request 取消的 ctx，再替每一次嘗試加上自己的 timeout \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{Webhook 的限制}
+
+Webhook 要求接收方有一個可以從外面連進來的網址，所以只適合 server 對 server。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{7.4cm}L@{}}
+\toprule
+\hd{對方是什麼} & \hd{能不能收 Webhook} \\
+\midrule
+\endhead
+有後端系統的商家、合作夥伴 & 能 \\*
+手機 App、瀏覽器裡的網頁 & 不能，外面連不進去 \\*
+只在內部網路的系統、沒有工程人力的商家 & 很難，或是做不到 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+對方沒辦法收的時候，有三種替代的方式：定期用查詢的 API 來問；提供一個「事件清單」的 API，讓對方用 cursor 分頁來拿「上次之後的新事件」；或是長連線。事件清單等於把推送反過來變成拉取，進度由對方自己控制，所以不會漏。
+
+\textbf{Webhook 不能當成唯一的資料來源。}它只能盡力送到。完整的設計是通知、查詢、對帳三樣都有，讓收不到或沒辦法收的接入方有別的路可以走。
+
+\section{什麼時候不該用 Webhook}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{7.4cm}L@{}}
+\toprule
+\hd{情況} & \hd{應該用的} \\
+\midrule
+\endhead
+公司內部的 service 之間傳事件 & message queue \\*
+即時推送到使用者的畫面 & WebSocket 或 SSE \\*
+結果幾十毫秒之內就能確定 & 直接放在 API 的 response 裡 \\*
+對方沒辦法提供公開的網址 & 定期查詢、事件清單，或是長連線 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+可以把 Webhook 想成跨越公司邊界的 message queue。內部用 queue；對外沒辦法讓對方連進來，所以改用 HTTP 打過去，再自己補上 retry、簽名和去重。
+
+% ============================================================
+\blk{實測}
+
+有兩個程式，分別扮演兩邊。\code{open/04-sender} 是送出方，付款的 API 回應之後在背景送出通知；每次嘗試的 timeout 是 2 秒，最多試 4 次，間隔是 1、2、4 秒，背景的 worker 有 2 個。\code{open/04-receiver} 是接收方，用 Redis 記錄處理過的 event ID，可以切換成正常、先失敗兩次、回應很慢三種模式。
+
+\begin{tbl}[六種情況]
+\begin{xltabular}{\linewidth}{@{}P{0.4cm}P{3.8cm}P{2.0cm}P{4.6cm}L@{}}
+\toprule
+ & \hd{情況} & \hd{API 回應} & \hd{送出方} & \hd{接收方} \\
+\midrule
+\endhead
+1 & 接收方正常 & 5.2 ms & 第 1 次就成功 & 收到 1 次，處理 1 次 \\*
+2 & 接收方前兩次回 500 & 0.64 ms & 失敗、等 1 秒、失敗、等 2 秒、第 3 次成功 & 收到 3 次，處理 1 次 \\
+3 & 接收方處理完了，但 5 秒後才回應 & 0.62 ms & 第 1 次 timeout，1 秒後第 2 次成功 & 收到 2 次，處理 1 次。第 2 次判斷是重複的，仍然回 200 \\
+4 & 接收方沒有啟動 & 0.66 ms & 4 次都連不上，間隔 1、2、4 秒，然後放棄 & 沒有執行 \\
+5 & 改成在 handler 裡直接送，接收方回應很慢 & 3.29 秒 & 第 1 次 timeout，1 秒後第 2 次成功 & 收到 2 次，處理 1 次 \\*
+6 & 背景的 goroutine 用 request 的 ctx & 0.56 ms & \code{context canceled}，不再重試 & 什麼都沒收到 \\
+\bottomrule
+\end{xltabular}
+\tblnote{第 1 種的 5.2 ms 是程式啟動後的第一個 request，比之後的慢。}
+\end{tbl}
+
+\textbf{在背景送，API 的回應時間就和對方無關。}第 2、3、4 種的對方分別是失敗、很慢、完全連不上，API 都在 0.7 ms 之內回應。付款這件事不會因為通知失敗而失敗。
+
+\textbf{在 handler 裡直接送，會被對方拖慢。}第 5 種的 3.29 秒，是 2 秒的 timeout、1 秒的等待，再加上一次很快的重試。和 0.6 ms 相比慢了大約五千倍，而且慢的原因完全在別人的 server 上。
+
+\textbf{「處理完了但回應太慢」一定造成重複。}第 3 種的接收方第一次就處理完了，送出方卻認為失敗，所以送了第二次。接收方用 event ID 認出重複，只處理一次，並且回 200，送出方才停下來。
+
+\textbf{用 request 的 ctx，事件會直接消失。}第 6 種的 API 正常回應，接收方卻一個 request 都沒收到。錯誤是 \code{context canceled}，不是 deadline 到期。這種錯誤在自己的電腦上很難發現，因為 API 看起來完全正常。
+
+\textbf{放棄之後，事件就沒有了。}第 4 種試了四次之後放棄。這個程式的事件只存在記憶體裡，程式重啟，或是對方停機超過 7 秒，這筆通知就永遠送不到。
+
+\textbf{等待 retry 的時候不占 goroutine。}送出方閒置時有 8 個 goroutine，正在送的時候是 10 或 12 個，結束後回到 8 個。等待重試的那幾秒沒有增加，因為那是 worker 自己在 sleep。這也表示一個很慢的接收方會占住一個 worker；兩個 worker 都被占住時，其他接收方的通知就全部卡在後面。
+
+% ============================================================
+\blk{常見誤解}
+
+\myth{Webhook 送出去，對方回 200，就是送到了；沒有回 200，就是沒送到。}
+     {沒有回 200 也可能是對方已經處理完，只是 response 沒有回來。送出方分不出來，只能再送。}
+
+\myth{重複送是 bug，應該想辦法只送一次。}
+     {要保證不漏，就一定可能重複。這是 at least once 的代價，由接收方用 event ID 去重。}
+
+\myth{收到重複的事件，應該回錯誤讓對方知道。}
+     {回錯誤，對方會當成失敗繼續重試。重複的要回 2xx。}
+
+\myth{在 handler 裡把通知送完再回應，比較簡單，也比較可靠。}
+     {那樣 API 的回應時間由對方的 server 決定。實測對方慢的時候，API 從 0.6 ms 變成 3.29 秒。}
+
+\myth{背景的 goroutine 可以直接用 handler 的 ctx。}
+     {handler return 之後 ctx 就被取消。實測接收方一個 request 都沒有收到。}
+
+\myth{Webhook 的網址只有我們和對方知道，不需要驗簽。}
+     {它是公開在網路上的網址，任何人都能送 request。沒有驗簽，就能偽造付款成功的通知。}
+
+\myth{接收方應該把事情處理完再回應，確保成功。}
+     {處理得久，送出方會 timeout 然後重送。應該收下、記錄，立刻回 2xx，再到背景處理。}
+
+\myth{事件會照發生的順序送到。}
+     {retry 會打亂順序。接收方要用事件裡的時間或版本判斷新舊。}
+
+\myth{有了 Webhook，就不需要查詢的 API。}
+     {Webhook 只能盡力送到。對方說沒收到時，要有查詢和重送可以用。}
+
+\myth{Webhook 可以用來通知手機 App。}
+     {它需要對方有公開的網址，只適合 server 對 server。推送到使用者的畫面要用 WebSocket 或 SSE。}
+
+% ============================================================
+\blk{延伸問答}
+
+\qa{對方一直回 500 怎麼辦？}
+   {間隔越拉越長地重試，到上限就停，標成失敗，並且提供查詢和手動重送。同一個網址連續失敗太多次，要自動停用並通知對方，避免一直浪費資源。}
+
+\qa{retry 的間隔和次數怎麼定？}
+   {實驗用的是幾秒，正式的系統會長很多：從幾秒開始，逐次加長到幾小時，總共持續一兩天。目的是讓對方有時間修好，又不會在他剛恢復的時候一次收到大量的通知。}
+
+\qa{接收方的去重紀錄要保存多久？}
+   {至少要比送出方會重試的總時間長。送出方最多重試兩天，去重的紀錄就要留超過兩天。用 Redis 的話，設成對應的 TTL。}
+
+\qa{一個很慢的接收方，會不會拖累其他人？}
+   {所有的接收方共用同一組 worker 的話，會。量大之後要按接收方隔離：各自有同時送的上限和各自的 queue，連續失敗的暫時停送，定期試一次，恢復之後再補送。}
+
+\qa{怎麼防止別人拿登記的網址來打我們內部的系統？}
+   {登記的時候和送出之前都要檢查。只允許 HTTPS；把網域解析成 IP 之後，確認不是內部網路或本機的位址；不跟著 redirect 走。}
+
+\qa{接收方怎麼在自己的電腦上測試？}
+   {這是 Webhook 的實際困難，因為自己的電腦通常沒有公開的網址。平台通常會提供測試用的事件、可以重送任何一筆的功能，以及每一次 delivery 的紀錄。}
+
+\qa{Webhook 和 API 的簽名有什麼不同？}
+   {方向相反，內容比較少。API 是對方簽、我們驗，要簽的內容包括 method、path、query；Webhook 是我們簽、對方驗，只簽 timestamp 和 body，因為網址是對方自己的。}

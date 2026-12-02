@@ -1,0 +1,306 @@
+\chapter{Kratos：實作安全的檢查}
+\label{ch:kratos-security}
+
+\begin{gist}
+\chref{ch:sign}{7}和\chref{ch:idem}{8}的每一道檢查，在 Kratos 裡各有適合的位置。判斷的方式是看它需要什麼。
+
+需要原始的 HTTP request 的，放在 Filter：產生 request id、驗簽。驗簽要用 body 原始的 bytes，而 middleware 拿到的已經是解好的物件。只需要知道「是誰」和「呼叫哪個 API」的，放在 middleware：rate limit、權限、idempotency；它們可以用 selector 指定範圍，HTTP 和 gRPC 也能共用。要查了資料才能判斷的，放在 biz。
+
+Filter 驗證過的身分放進 ctx，後面的每一層都從 ctx 拿。
+\end{gist}
+
+% ============================================================
+\blk{原理}
+
+\section{每一件事放在哪裡}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{0.5cm}P{3.4cm}P{3.6cm}L@{}}
+\toprule
+ & \hd{要做的事} & \hd{放在哪裡} & \hd{理由} \\
+\midrule
+\endhead
+1 & 產生 request id & Filter & 最外層。後面任何一層回的錯誤都帶得到它，包括 404 \\*
+2 & 驗簽、timestamp、nonce & Filter & 需要原始的 body；越早擋掉越省資源；不存在的 path 也要驗 \\
+3 & recovery、tracing、logging & middleware & 和協定無關 \\
+4 & 按接入方的 rate limit & middleware & 從 ctx 拿身分；HTTP 與 gRPC 共用 \\
+5 & 權限的範圍 & middleware & 用 operation 判斷這個接入方能不能呼叫這個 API \\
+6 & idempotency & middleware，加上 selector & 只套在會改資料的 operation \\
+7 & 參數的檢查 & middleware & 最靠近 service \\
+8 & 資料層級的授權 & biz & 要查了資料才能判斷 \\*
+9 & 輸出的格式、遮蔽內部的錯誤 & ResponseEncoder、ErrorEncoder & 所有 response 的出口 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+建立 server 時的寫法，順序就是上面的順序：
+
+\begin{codego}
+srv := khttp.NewServer(
+    khttp.Address(":8000"),
+    khttp.Timeout(2*time.Second),
+    khttp.Filter(kit.RequestID, verify(rdb)), // 先 request id，再驗簽
+    khttp.Middleware(
+        recovery.Recovery(),
+        rateLimit(rdb, 30, 10*time.Second),
+        idem, // 用 selector 包過的 idempotency
+    ),
+    khttp.ResponseEncoder(kit.EncodeResponse),
+    khttp.ErrorEncoder(kit.EncodeError),
+    khttp.NotFoundHandler(kit.NotFound),
+    khttp.MethodNotAllowedHandler(kit.MethodNotAllowed),
+)
+\end{codego}
+
+\section{為什麼驗簽放在 Filter}
+
+\begin{itemize}
+  \item \textbf{需要原始的 body。}簽的是 body 原始的 bytes。middleware 拿到的是 decode 之後的物件，把它重新轉成 JSON，欄位的順序和空白可能不一樣，簽名就對不上。
+  \item \textbf{比較早。}Filter 在比對 route 和 decode 之前。沒有通過的 request 不會花到後面的成本。
+  \item \textbf{不存在的 path 也會經過。}打到不存在的 path 的 request 不會進 middleware，但會經過 Filter。沒有簽名的人連「這個 path 存不存在」都試不出來。
+\end{itemize}
+
+代價是 Filter 只有 HTTP 適用。同一個 service 如果也開放 gRPC 給外部，gRPC 那邊要另外處理；常見的情況是 gRPC 只給內部用，外部的流量都走 HTTP。
+
+\section{Filter 的寫法}
+
+Filter 的型別是標準的 \code*{func(http.Handler) http.Handler}。
+
+\begin{codego}
+func verify(rdb *redis.Client) khttp.FilterFunc {
+    return func(next http.Handler) http.Handler {
+        return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+            if r.URL.Path == "/healthz" { // 白名單
+                next.ServeHTTP(w, r)
+                return
+            }
+            // 1. 用 AppKey 查出 secret；2. 檢查 timestamp
+            // 3. 讀出 body，重算簽名並比對；再把 body 放回 r.Body
+            // 4. 用 SetNX 記下 nonce
+            // 任何一步失敗：寫 log、呼叫 kit.EncodeError、return
+            // 都通過：把身分放進 ctx，交給下一層
+            next.ServeHTTP(w, r.WithContext(kit.WithApp(r.Context(), app)))
+        })
+    }
+}
+\end{codego}
+
+四個要注意的地方：
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{4.8cm}L@{}}
+\toprule
+\hd{做法} & \hd{原因} \\
+\midrule
+\endhead
+讀完 body 之後，用同樣的內容做一個新的放回 \code{r.Body} & body 是只能讀一次的 stream。不放回去，後面的 handler 讀到的是空的 \\*
+讀之前用 \code{http.MaxBytesReader} 限制大小 & 驗簽要把整個 body 讀進記憶體，沒有上限就能被用來耗光記憶體 \\*
+失敗時直接呼叫 ErrorEncoder 用的那個 function & Filter 裡的錯誤不會經過 ErrorEncoder。直接呼叫同一個 function，格式才會一致 \\*
+失敗的原因分兩份 & 詳細的原因寫 log；回給對方的是同一句話 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{把身分放進 ctx}
+
+Filter 驗證通過之後，用\chref{ch:context}{3}的寫法把身分放進 ctx。key 是不公開的型別，只公開兩個 function：
+
+\begin{codego}
+type appKey struct{}
+
+func WithApp(ctx context.Context, app string) context.Context {
+    return context.WithValue(ctx, appKey{}, app)
+}
+
+func AppFrom(ctx context.Context) string {
+    app, _ := ctx.Value(appKey{}).(string)
+    return app
+}
+\end{codego}
+
+Filter 是 \code{net/http} 層的，要用 \code{r.WithContext(...)} 做出一個帶著新 ctx 的 request，再交給下一層。Kratos 會從這個 request 的 ctx 繼續往下衍生，所以 middleware、service、biz 用 \code{AppFrom(ctx)} 都拿得到。
+
+後面的每一層都只相信 ctx 裡的身分，不再去讀 header。header 是對方寫的；ctx 裡的值是驗證過之後才放進去的。
+
+\section{middleware 的寫法：rate limit}
+
+\begin{codego}
+func rateLimit(rdb *redis.Client, limit int64, d time.Duration) middleware.Middleware {
+    return func(next middleware.Handler) middleware.Handler {
+        return func(ctx context.Context, req any) (any, error) {
+            slot := time.Now().Unix() / int64(d.Seconds()) // 現在是第幾個區間
+            key := fmt.Sprintf("rl:%s:%d", kit.AppFrom(ctx), slot)
+            n, err := rdb.Incr(ctx, key).Result()
+            if err != nil {
+                return next(ctx, req) // Redis 出問題：放行
+            }
+            if n == 1 {
+                rdb.Expire(ctx, key, d)
+            }
+            if n > limit {
+                if tr, ok := transport.FromServerContext(ctx); ok {
+                    tr.ReplyHeader().Set("Retry-After", "10")
+                }
+                return nil, kerrors.New(429, "RATE_LIMITED", "too many requests")
+            }
+            return next(ctx, req)
+        }
+    }
+}
+\end{codego}
+
+和 Filter 不一樣的地方：
+
+\begin{itemize}
+  \item 拒絕的時候只要回傳一個 Kratos 的 error，不用自己寫 response。這個 error 會走到 ErrorEncoder，格式自然一致。
+  \item 要寫 response 的 header，從 ctx 拿出 transport，用 \code{ReplyHeader()}。middleware 沒有 \code{http.ResponseWriter}。
+  \item 身分從 ctx 拿，是 Filter 放進去的。
+\end{itemize}
+
+\section{middleware 的寫法：idempotency}
+
+idempotency 的 middleware 包在 handler 的外面，流程是\chref{ch:idem}{8}的四步：
+
+\begin{enumerate}
+  \item 從 ctx 的 transport 讀出 \code{Idempotency-Key} 這個 header。沒有帶就直接呼叫 \code{next}。
+  \item 用 \code{SetNX} 占位，內容是「處理中」和 request 內容的 hash。
+  \item 沒占到：讀出紀錄。內容的 hash 不同回 422；還在處理中回 409；已經完成就直接回上一次的結果，不呼叫 \code{next}。
+  \item 占到了：呼叫 \code{next}。成功就把結果存回去；失敗就把占位刪掉。
+\end{enumerate}
+
+它只需要套在會改資料的 API，所以用 selector 包起來：
+
+\begin{codego}
+idem := selector.Server(idempotency(rdb)).
+    Match(func(ctx context.Context, operation string) bool {
+        return operation == "/open.v1.Order/Create" // 只套在建立訂單
+    }).Build()
+\end{codego}
+
+這個 middleware 要算 request 內容的 hash。從 proto 產生的 handler，middleware 拿到的是解好的物件，可以把它重新編成固定格式的 bytes 再算。這份筆記的實驗用的是手寫的 handler，直接把原始的 body 傳了進去。
+
+順序上，rate limit 排在 idempotency 的前面：被限制的 request 不應該去動 idempotency 的紀錄。
+
+\section{Redis 出問題時，三個地方的選擇不同}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.2cm}P{3.6cm}L@{}}
+\toprule
+\hd{檢查} & \hd{Redis 出問題時} & \hd{理由} \\
+\midrule
+\endhead
+nonce & 拒絕，回 503 & 放行的話，讓 Redis 掛掉就能繞過防重放 \\*
+idempotency & 拒絕，回 503 & 放行的話，retry 可能造成重複執行 \\*
+rate limit & 放行，寫 log & rate limit 保護的是資源，不是正確性。因為它壞掉而拒絕所有人，損失比較大 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+原則是：壞掉時放行會不會出錯。會出錯的要拒絕，只是少了保護的可以放行。更完整的比較在\chref{ch:redis-other}{22}。
+
+\section{內建的 ratelimit 是另一回事}
+
+Kratos 內建的 \code{ratelimit} middleware 看的是這個 instance 自己的負載：CPU 的使用率和進行中的 request 數，過載時拒絕新的 request。它不知道對方是誰，數字也不跨 instance 共用。
+
+它和上面自己寫的 rate limit 是\chref{ch:idem}{8}說的兩種：一種保護 service 自己，一種是每個接入方的額度。兩個會同時存在，內建的那個排在比較前面。
+
+\section{資料層級的授權放在 biz}
+
+「這個接入方能不能呼叫這個 API」只需要身分和 operation，放在 middleware。「這個接入方能不能看這一筆訂單」要先把訂單查出來，才知道它是誰的，所以寫在 biz 的 method 裡：
+
+\begin{codego}
+func (uc *OrderUsecase) Get(ctx context.Context, id int64) (*Order, error) {
+    o, err := uc.repo.FindByID(ctx, id)
+    if err != nil {
+        return nil, err
+    }
+    if o.AppKey != auth.AppFrom(ctx) { // 不是他的訂單
+        return nil, kerrors.NotFound("ORDER_NOT_FOUND", "order not found")
+    }
+    return o, nil
+}
+\end{codego}
+
+這裡回的是 404，不是 403。回 403 等於告訴對方「這個編號的訂單存在，只是不是你的」。
+
+\section{移到 API Gateway}
+
+規模大的平台會把驗簽和 rate limit 放到獨立的 API Gateway，後面的 service 只處理驗證過的 request。設計是一樣的，只是執行的位置往前移。
+
+這時 service 這一邊要注意兩件事：只接受來自 Gateway 的連線；身分由 Gateway 用內部約定的方式傳進來，例如一個 header，service 的 Filter 把它讀出來放進 ctx。後面的 middleware 和 biz 不用改，因為它們本來就只看 ctx。
+
+% ============================================================
+\blk{實測}
+
+程式是 \code{open/02-secure} 和 \code{open/03-idem}，版本是 Kratos v2.9.2。每種情況的 response 在\chref{ch:sign}{7}和\chref{ch:idem}{8}，這裡只列和「放在哪一層」有關的觀察。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{5.4cm}L@{}}
+\toprule
+\hd{要確認的事} & \hd{看到的結果} \\
+\midrule
+\endhead
+Filter 放進 ctx 的值，handler 拿不拿得到 & 拿得到。正確簽名的 response 裡有 \code{"app":"demo"}，這個值是 handler 從 ctx 讀出來的 \\*
+被 Filter 拒絕的 request 有沒有進到 handler & 沒有。server 沒有印出任何業務的 log \\
+Filter 裡回的錯誤，格式是不是一致 & 一致。401 的 response 和 handler 回的錯誤是同一個形狀，也有 request id \\
+打到不存在的 path 會不會經過 Filter & 會。404 和 405 的 response 都有 request id \\
+selector 有沒有限制範圍 & 有。\code{/v1/ping} 只有 rate limit，沒有 idempotency \\*
+middleware 寫的 header 有沒有送出去 & 有。被限制的 response 帶著 \code{Retry-After: 10}；重播的 response 帶著 \code{Idempotent-Replayed: true} \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\textbf{Filter 和 Kratos 的 ctx 是接得起來的。}Filter 用標準的 \code{r.WithContext} 放進去的值，一路到 handler 都還在。這一章的分層就建立在這件事上。
+
+\textbf{兩個 Filter 的順序有作用。}request id 排在驗簽的前面，所以驗簽失敗的 401 也有 request id。
+
+% ============================================================
+\blk{常見誤解}
+
+\myth{安全的檢查都是 middleware。}
+     {驗簽需要原始的 body，要放在 Filter。middleware 拿到的是解好的物件。}
+
+\myth{Filter 裡回的錯誤會自動走 ErrorEncoder。}
+     {Filter 在 Kratos 的 handler 外面，要自己寫 response。直接呼叫 ErrorEncoder 用的那個 function，格式才會一致。}
+
+\myth{Filter 讀完 body 之後，handler 還是讀得到。}
+     {body 只能讀一次。Filter 要用同樣的內容做一個新的放回去。}
+
+\myth{Filter 放進 ctx 的值，Kratos 的 middleware 拿不到，因為是兩套系統。}
+     {拿得到。Kratos 的 ctx 是從那個 request 的 ctx 衍生的。實測 handler 讀到了 Filter 放的身分。}
+
+\myth{後面的層可以再讀一次 header 裡的 AppKey。}
+     {header 是對方寫的。要用 Filter 驗證之後放進 ctx 的那個值。}
+
+\myth{Kratos 內建的 ratelimit 可以當成每個接入方的額度。}
+     {它看的是這個 instance 的負載，不分對方是誰，數字也不共用。接入方的額度要自己用 Redis 做。}
+
+\myth{Redis 出問題時，所有的檢查都應該放行，避免影響服務。}
+     {nonce 和 idempotency 放行會出錯，要拒絕。只有 rate limit 適合放行。}
+
+\myth{「能不能看這筆資料」也可以放在 middleware。}
+     {middleware 還沒有查資料，不知道這筆資料是誰的。這種判斷寫在 biz。}
+
+\myth{idempotency 應該套在所有的 API。}
+     {查詢不需要。只套在會改資料、而且重複執行會出問題的 operation，用 selector 指定。}
+
+% ============================================================
+\blk{延伸問答}
+
+\qa{為什麼驗簽放 Filter，而不是 middleware？}
+   {因為要用 body 原始的 bytes。Kratos 的 middleware 在 decode 之後才執行，重新編碼的結果不保證和原本一樣。另外 Filter 比較早，不存在的 path 也會檢查。}
+
+\qa{白名單寫在 Filter 裡，是用 path 比對。middleware 的 selector 用的是 operation。兩種不一致怎麼辦？}
+   {這是 Filter 的限制：它在比對 route 之前，還不知道 operation。實務上不需要驗簽的 path 很少，通常只有健康檢查，寫死在 Filter 裡就夠了。需要細緻控制範圍的檢查，都放在 middleware。}
+
+\qa{gRPC 也要驗簽的話怎麼辦？}
+   {gRPC 有自己的攔截機制，Kratos 的 middleware 在 gRPC 也適用，但一樣拿不到原始的 bytes。常見的安排是對外只開 HTTP，由 HTTP 的 Filter 或 API Gateway 驗簽；gRPC 只給內部的 service 使用，用 mTLS 這類方式確認身分。}
+
+\qa{檢查的順序可以調整嗎？}
+   {有幾個不能換：request id 要最外面；驗簽要在 rate limit 的前面，否則不知道算在誰身上；rate limit 要在 idempotency 的前面；用到 Redis 的 nonce 要在算完簽名之後。其他的可以看情況。}
+
+\qa{權限的範圍怎麼做？}
+   {每個 AppKey 有一份「可以呼叫哪些 operation」的清單。middleware 從 ctx 拿身分，從 transport 拿 operation，查清單。清單通常放在 cache 裡，因為每個 request 都要查。}
+
+\qa{要怎麼測試這些 Filter 和 middleware？}
+   {它們都是普通的 function。Filter 可以用標準函式庫的 \code{httptest} 做出 request 和記錄 response 的物件來測。middleware 可以直接傳進一個假的 \code{next}，檢查它有沒有被呼叫、拿到什麼 ctx。Redis 用真的，或是換成符合同一個 interface 的假實作。}

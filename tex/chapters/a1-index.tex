@@ -1,0 +1,105 @@
+\chapter{實驗索引}
+\label{app:index}
+
+所有的程式都在 \repourl，路徑以專案的根目錄為起點。每個資料夾是一個可以獨立執行的程式，用 \code*{go run ./路徑} 執行。「需要」那一欄是執行之前要先啟動的服務，啟動的方式在附錄 B。
+
+\section{\code{gmp/}：Go runtime}
+
+只用標準函式庫。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}LP{1.6cm}@{}}
+\toprule
+\hd{程式} & \hd{看什麼} & \hd{章} \\
+\midrule
+\endhead
+\code{gmp/00-runtime} & \code{runtime} package 公開的 function；\code{LockOSThread} 的效果 & 1、2 \\*
+\code{gmp/01-count} & 開 10 萬個 goroutine 的時候，thread 有幾個 & 1 \\
+\code{gmp/02-schedtrace} & 用 \code{schedtrace} 看每個 queue 的長度 & 1 \\
+\code{gmp/03-preempt} & asynchronous preemption 開啟和關閉的差別 & 1 \\
+\code{gmp/04-runnext} & 只有一個 P 的時候，G 執行的順序 & 1 \\
+\code{gmp/05-blocking} & 三種等待的方式，各自讓 thread 增加多少 & 2 \\
+\code{gmp/06-trace} & 用 \code*{go tool trace} 看排程 & 1 \\*
+\code{gmp/07-nopriority} & goroutine 沒有優先權：背景的運算怎麼影響一個反覆醒來的 G & 1 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{\code{demo/}：context 與 interface}
+
+只用標準函式庫。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}LP{1.6cm}@{}}
+\toprule
+\hd{程式} & \hd{看什麼} & \hd{章} \\
+\midrule
+\endhead
+\code{demo/ctxpass} & deadline 怎麼一層一層傳下去，每一層看到的剩餘時間 & 3 \\*
+\code{demo/ctxtree} & 衍生出來的 ctx 怎麼串在一起；取消和 deadline 的差別 & 3 \\*
+\code{demo/layers} & 三層的結構、依賴的方向、用假的 repo 測試 business logic & 4 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{\code{kratos/}：Kratos 的行為}
+
+每個程式是單一的檔案，手寫了原本由 proto 產生的 handler。
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.6cm}LP{1.6cm}@{}}
+\toprule
+\hd{程式} & \hd{看什麼} & \hd{章} \\
+\midrule
+\endhead
+\code{kratos/01-hello} & 最小的 HTTP service；不存在的 path 預設回什麼 & 13 \\*
+\code{kratos/02-onion} & Filter 和 middleware 執行的順序；中間被擋下的時候誰還會執行 & 13 \\
+\code{kratos/03-errors} & 三種 error 預設的 response；自訂 ErrorEncoder；panic 的 stack & 13、14 \\
+\code{kratos/04-timeout} & server 的 timeout 對看 ctx 和不看 ctx 的 handler 各有什麼效果 & 3、13、14 \\*
+\code{kratos/05-selector} & 用 operation 讓 middleware 只套用在一部分的 API & 13 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+用 \code*{kratos new helloworld} 產生的專案不在這個專案裡。第 6、12、15 章看的是它的 proto、規格檔和產生工具的設定。
+
+\section{\code{open/}：對外的 API 與 Webhook}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.4cm}P{1.5cm}LP{1.8cm}@{}}
+\toprule
+\hd{程式} & \hd{需要} & \hd{看什麼} & \hd{章} \\
+\midrule
+\endhead
+\code{open/kit} & & 共用的 package：request id、統一的 response 格式、ErrorEncoder、簽名的算法 & 14、16 \\*
+\code{open/call} & & 會算簽名的 client，可以用參數模擬各種攻擊 & 7 \\
+\code{open/01-envelope} & & 統一的格式和 Kratos 預設的格式；cursor 分頁 & 5、14 \\
+\code{open/02-secure} & Redis & 驗簽、timestamp、nonce；身分怎麼傳到 handler & 7、16 \\
+\code{open/03-idem} & Redis & idempotency key；按接入方的 rate limit & 8、16 \\
+\code{open/04-sender} & & Webhook 的送出方：背景送出、timeout、retry & 3、10、17 \\*
+\code{open/04-receiver} & Redis & Webhook 的接收方：驗簽、去重；可以模擬失敗和很慢 & 10、17 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
+
+\section{\code{store/}：MySQL 與 Redis}
+
+\begin{tbl}
+\begin{xltabular}{\linewidth}{@{}P{3.4cm}P{1.5cm}LP{1.8cm}@{}}
+\toprule
+\hd{程式} & \hd{需要} & \hd{看什麼} & \hd{章} \\
+\midrule
+\endhead
+\code{store/lab} & & 共用的 package：建立連線；每秒印出 goroutine、thread、pool 的狀態 & 18 \\*
+\code{store/load} & & 壓力測試的工具：指定同時的連線數和總數，印出 status code 的分布和延遲 & 18 \\
+\code{store/01-crud} & MySQL & 分層、參數化的查詢、DB 的 error 轉成業務的 error、unique index & 14、18、19 \\
+\code{store/01-crud-gorm} & MySQL & 把 data 層換成 GORM & 12 \\
+\code{store/01-crud-ent} & MySQL & 把 data 層換成 ent & 12 \\
+\code{store/02-pool} & MySQL & pool 的上限和 throughput、goroutine、thread 的關係 & 18 \\
+\code{store/03-timeout} & MySQL & 有沒有把 ctx 傳給查詢；deadline 之後 MySQL 那邊的情況 & 18 \\
+\code{store/04-cache} & 兩個都要 & cache-aside；把「查不到」也 cache；Redis 停掉時的降級 & 21 \\
+\code{store/05-stampede} & 兩個都要 & 熱門的 key 過期時，有沒有 singleflight 的差別 & 21 \\*
+\code{store/06-stock} & MySQL & 扣庫存的三種寫法 & 19 \\
+\bottomrule
+\end{xltabular}
+\end{tbl}
